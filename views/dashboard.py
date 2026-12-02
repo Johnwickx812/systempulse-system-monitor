@@ -10,7 +10,7 @@ import streamlit as st
 
 from alerts import HEALTH_SCORING_DOCUMENTATION
 from database import format_utc_to_local
-from pages import (
+from views import (
     build_usage_line_chart,
     fetch_context_alerts,
     fetch_context_metrics,

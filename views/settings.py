@@ -15,7 +15,7 @@ from database import (
     rotate_remote_agent_token,
     update_monitoring_config,
 )
-from pages import (
+from views import (
     fetch_context_alerts,
     fetch_context_metrics,
     format_connection_status,

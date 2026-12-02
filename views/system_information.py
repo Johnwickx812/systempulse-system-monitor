@@ -8,7 +8,7 @@ import pandas as pd
 import streamlit as st
 
 from device_info import DEPLOYMENT_LIMITATION_NOTE
-from pages import render_metric_card, render_status_badge, show_dataframe
+from views import render_metric_card, render_status_badge, show_dataframe
 
 
 def render(context: dict[str, Any]) -> None:

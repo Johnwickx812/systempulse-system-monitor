@@ -204,7 +204,7 @@ def test_machine_fingerprint_is_sha256_hex() -> None:
 
 
 def test_personalized_installer_status_labels_and_settings_rotate_ui(tmp_path: Path, monkeypatch) -> None:
-    from pages import build_personalized_installer_script, format_connection_status, load_uninstaller_script
+    from views import build_personalized_installer_script, format_connection_status, load_uninstaller_script
 
     assert format_connection_status("Online") == "Connected"
     assert format_connection_status("Offline") == "Disconnected"

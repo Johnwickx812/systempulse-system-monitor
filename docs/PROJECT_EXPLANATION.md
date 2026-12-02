@@ -35,7 +35,7 @@ SystemPulse was built as a practical learning and portfolio project to practice:
 
 SystemPulse has three main layers that all run inside the same Python/Streamlit application:
 
-1. **Presentation Layer (`app.py` and `pages/*.py`)**:
+1. **Presentation Layer (`app.py` and `views/*.py`)**:
    Shows the login/registration screen first, renders the sidebar navigation, displays metric cards and Plotly charts, and handles button clicks and CSV downloads.
 2. **Monitoring & Business Logic Layer (`auth.py`, `device_info.py`, `monitor.py`, `services.py`, `alerts.py`, `reports.py`)**:
    Validates passwords, reads OS/hardware details, collects live CPU/RAM/Disk/Network/Process metrics, checks service status, evaluates thresholds, and formats CSV files.
@@ -57,7 +57,7 @@ app.py (checks st.session_state["authenticated_user"])
                             ├── alerts.compute_overall_health()
                             ├── database.insert_system_metric() (rate-limited)
                             ├── alerts.evaluate_and_record_alerts()
-                            └── pages/<selected>.render(context)
+                            └── views/<selected>.render(context)
 ```
 
 ---

@@ -103,14 +103,14 @@ Only technologies actually used in the codebase are listed below:
 
 ```mermaid
 flowchart LR
-    User["Browser User"] --> App["Streamlit UI (app.py & pages/)"]
+    User["Browser User"] --> App["Streamlit UI (app.py & views/)"]
     App --> Auth["Authentication (auth.py)"]
     Auth --> DB[("SQLite (database.py)")]
     App --> Telemetry["Telemetry Collectors (device_info.py, monitor.py, services.py)"]
     Telemetry --> OS["Host OS (Linux / Windows)"]
     Telemetry --> Alerts["Thresholds & Health Score (alerts.py)"]
     Alerts --> DB
-    DB --> Charts["Plotly Charts & CSV Reports (pages/, reports.py)"]
+    DB --> Charts["Plotly Charts & CSV Reports (views/, reports.py)"]
     Charts --> App
 ```
 
@@ -149,7 +149,7 @@ systempulse/
 │   ├── BACKEND_DEPLOYMENT.md   # Render FastAPI Backend + Streamlit Cloud connection guide
 │   ├── INTERVIEW_PREPARATION.md# Technical Q&A with Malayalam concept explanations
 │   └── PROJECT_EXPLANATION.md  # Plain-English walkthrough of every module
-├── pages/
+├── views/
 │   ├── __init__.py             # Shared UI cards, status badges, and Plotly chart builders
 │   ├── alert_history.py        # Stored alert table, severity filter, and CSV export
 │   ├── dashboard.py            # Main system health overview & target badge

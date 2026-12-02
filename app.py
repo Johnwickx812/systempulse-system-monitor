@@ -12,10 +12,16 @@ Supports two primary execution scenarios:
 
 from __future__ import annotations
 
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import streamlit as st
+
+ROOT_DIR = Path(__file__).resolve().parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
 from alerts import compute_overall_health, evaluate_and_record_alerts
 from auth import authenticate_user, register_user
@@ -43,7 +49,7 @@ from database import (
 )
 from device_info import collect_device_info, detect_execution_environment
 from monitor import collect_system_snapshot, collect_top_processes
-from pages import (
+from views import (
     alert_history,
     dashboard,
     format_connection_status,

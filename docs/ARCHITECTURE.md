@@ -10,7 +10,7 @@ This document describes the technical architecture, data flows, and database sch
 flowchart TB
     Browser["Web Browser (Desktop or Mobile)"] -->|"HTTP / WebSocket"| StreamlitApp["Streamlit Entrypoint (app.py)"]
 
-    subgraph Presentation["Presentation Layer (pages/)"]
+    subgraph Presentation["Presentation Layer (views/)"]
         AuthUI["Login & Register Tabs"]
         NavSidebar["Sidebar Navigation & Logout"]
         DashPage["Dashboard (dashboard.py)"]
@@ -126,7 +126,7 @@ flowchart LR
 
     Health --> RateCheck{"Elapsed >= refresh_interval_sec OR Refresh Now?"}
     RateCheck -->|"Yes"| SaveMetrics["insert_system_metric() & insert_service_statuses()"]
-    RateCheck -->|"No"| RenderUI["Render Selected Page (pages/*.py)"]
+    RateCheck -->|"No"| RenderUI["Render Selected Page (views/*.py)"]
     SaveMetrics --> AlertEval["alerts.evaluate_and_record_alerts()"]
     AlertEval --> StateDiff{"Severity changed from alert_states?"}
     StateDiff -->|"Yes (Warn/Crit/Recovery)"| InsertAlert["insert_alert() & upsert_alert_state()"]

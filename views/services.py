@@ -7,7 +7,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from pages import render_status_badge, show_dataframe
+from views import render_status_badge, show_dataframe
 
 
 def render(context: dict[str, Any]) -> None:

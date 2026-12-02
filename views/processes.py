@@ -8,7 +8,7 @@ import pandas as pd
 import streamlit as st
 
 from monitor import collect_top_processes
-from pages import render_metric_card, show_dataframe
+from views import render_metric_card, show_dataframe
 
 
 def render(context: dict[str, Any]) -> None:

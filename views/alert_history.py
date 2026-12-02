@@ -11,7 +11,7 @@ from alerts import HEALTH_SCORING_DOCUMENTATION
 from config import STATUS_CRITICAL, STATUS_NORMAL, STATUS_WARNING
 from database import format_utc_to_local
 from reports import export_alerts_csv, generate_report_filename
-from pages import fetch_context_alerts, show_dataframe
+from views import fetch_context_alerts, show_dataframe
 
 
 def render(context: dict[str, Any]) -> None:

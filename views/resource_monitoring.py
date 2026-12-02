@@ -8,7 +8,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from pages import (
+from views import (
     build_network_chart,
     build_usage_line_chart,
     fetch_context_metrics,
