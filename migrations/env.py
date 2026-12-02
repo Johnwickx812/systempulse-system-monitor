@@ -8,7 +8,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-from config import get_database_url
+from config import get_database_url, normalize_database_url
 from db_schema import metadata
 
 config = context.config
@@ -21,10 +21,10 @@ target_metadata = metadata
 def _resolved_url() -> str:
     env_url = os.environ.get("ALEMBIC_DATABASE_URL")
     if env_url:
-        return env_url
+        return normalize_database_url(env_url)
     cfg_url = config.get_main_option("sqlalchemy.url")
     if cfg_url:
-        return cfg_url
+        return normalize_database_url(cfg_url)
     return get_database_url()
 
 

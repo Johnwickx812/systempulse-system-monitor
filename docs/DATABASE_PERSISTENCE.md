@@ -47,19 +47,20 @@ Every schema initialization (`init_db()` / FastAPI lifespan) invokes [`migration
 
 ## 4. Safe Cloud Deployment Checklist (Zero Data Loss)
 
-### One-Time Cloud Persistence Setup
-1. Provision a persistent **PostgreSQL** database (Render PostgreSQL via `render.yaml`, Neon, or Supabase).
-   > Note: Render's managed `free` PostgreSQL plan expires after 30 days. For long-term free storage without expiry, attach a free external PostgreSQL URL from Neon or Supabase in Render's **Environment → `DATABASE_URL`**, or upgrade Render PostgreSQL.
-2. Set **`DATABASE_URL`** and **`SYSTEMPULSE_REQUIRE_PERSISTENT_DB=true`** in your Render Web Service environment variables.
-3. In Streamlit Community Cloud (**App Settings → Secrets**), set:
+### One-Time Cloud Persistence Setup (Neon PostgreSQL + Render + Streamlit)
+1. Copy your **Neon PostgreSQL** connection string (`postgresql://neondb_owner:...@...-pooler.<region>.aws.neon.tech/neondb?sslmode=require`).
+   - Both Neon's **pooled** (`-pooler`) and **direct** SSL endpoints are supported (`postgresql+psycopg://` with `sslmode=require`, `pool_pre_ping=True`, `pool_recycle=280`, and `prepare_threshold=None` for PgBouncer transaction pooling).
+2. In your **Render Web Service → Environment**, set:
+   - `DATABASE_URL=<your Neon connection string>` (make sure any old/unused Render-managed `DATABASE_URL` is replaced and `render.yaml` does not bind a Render `fromDatabase` database).
+   - `SYSTEMPULSE_REQUIRE_PERSISTENT_DB=true`
+3. In **Streamlit Community Cloud (App Settings → Secrets)**, set:
    ```toml
    SYSTEMPULSE_BACKEND_URL = "https://systempulse-system-monitor.onrender.com"
    ```
-   (Or set `DATABASE_URL = "postgresql://..."` if running standalone without the FastAPI backend.)
-4. Redeploy Render and verify `GET /health` returns:
-   ```json
-   {"status": "ok", "storage_mode": "persistent", "database_backend": "postgresql"}
-   ```
+   (Streamlit Remote Mode routes all login, registration, config, device, and telemetry calls over HTTPS to the Render FastAPI backend, sharing the same Neon database without needing Neon credentials on Streamlit Cloud.)
+4. Redeploy Render and verify:
+   - `GET /health` -> `{"status": "ok", "storage_mode": "persistent", "database_backend": "postgresql"}`
+   - `GET /health?check_db=true` -> includes `"database_connected": true`
 
 ### Before Deploying Future Code Changes
 1. Take a PostgreSQL snapshot / dump (or local SQLite backup) before running new schema migrations:

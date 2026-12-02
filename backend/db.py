@@ -71,9 +71,29 @@ def _is_ephemeral_render_sqlite_path(db_path: Path) -> bool:
         return True
 
 
+def _is_persistent_disk_path(db_target: Path | str) -> bool:
+    """Return True if db_target resolves inside a configured persistent disk mount."""
+    if isinstance(db_target, str):
+        if db_target.startswith("postgresql"):
+            return True
+        raw_path = db_target.replace("sqlite:///", "", 1) if db_target.startswith("sqlite:///") else db_target
+        target_path = Path(raw_path)
+    else:
+        target_path = db_target
+
+    disk_mount = os.environ.get("RENDER_DISK_PATH")
+    if not disk_mount:
+        return False
+    try:
+        return str(target_path.resolve()).startswith(str(Path(disk_mount).resolve()))
+    except OSError:
+        return False
+
+
 def initialize_backend_database() -> str | Path:
-    """Initialize backend schema/migrations safely and warn if Render ephemeral storage is detected."""
+    """Initialize backend schema/migrations safely and enforce persistent storage when required."""
     db_target = resolve_backend_db_target()
+    is_postgres = isinstance(db_target, str) and db_target.startswith("postgresql")
     ephemeral = is_ephemeral_render_filesystem(db_target)
     require_persistent = os.environ.get("SYSTEMPULSE_REQUIRE_PERSISTENT_DB", "").strip().lower() in {
         "1",
@@ -81,10 +101,10 @@ def initialize_backend_database() -> str | Path:
         "yes",
     }
 
-    if ephemeral and require_persistent:
+    if require_persistent and not is_postgres and (ephemeral or not _is_persistent_disk_path(db_target)):
         raise RuntimeError(
             "SYSTEMPULSE_REQUIRE_PERSISTENT_DB is enabled, but neither DATABASE_URL (PostgreSQL) "
-            "nor a persistent disk mount is configured."
+            "nor a persistent disk mount (RENDER_DISK_PATH) is configured."
         )
 
     if ephemeral:

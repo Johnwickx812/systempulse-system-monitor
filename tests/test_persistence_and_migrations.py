@@ -298,7 +298,37 @@ def test_backend_persistence_guards_and_health_fields(tmp_path: Path, monkeypatc
         assert payload["storage_mode"] == "persistent"
         assert payload["database_backend"] == "sqlite"
 
-    monkeypatch.setenv("RENDER", "true")
+        resp_live = client.get("/health?check_db=true")
+        assert resp_live.status_code == 200
+        assert resp_live.json()["database_connected"] is True
+
+    # Strictly fail anywhere if SYSTEMPULSE_REQUIRE_PERSISTENT_DB=true without Postgres or persistent disk
     monkeypatch.setenv("SYSTEMPULSE_REQUIRE_PERSISTENT_DB", "true")
     with pytest.raises(RuntimeError):
         initialize_backend_database()
+
+    monkeypatch.setenv("RENDER", "true")
+    with pytest.raises(RuntimeError):
+        initialize_backend_database()
+
+
+def test_neon_pooled_and_ssl_urls_supported() -> None:
+    neon_pooled = (
+        "postgresql://neondb_owner:pw@ep-cool-1234-pooler.us-east-2.aws.neon.tech/"
+        "neondb?sslmode=require&channel_binding=require"
+    )
+    norm = normalize_database_url(neon_pooled)
+    assert norm.startswith("postgresql+psycopg://")
+    assert "sslmode=require" in norm
+    assert "channel_binding=require" in norm
+
+    _get_engine.cache_clear()
+    eng = _get_engine(norm)
+    try:
+        assert eng.dialect.name == "postgresql"
+        assert eng.dialect.driver == "psycopg"
+        assert eng.pool._pre_ping is True
+        assert eng.pool._recycle == 280
+    finally:
+        eng.dispose()
+        _get_engine.cache_clear()

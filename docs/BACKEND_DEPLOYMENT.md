@@ -20,9 +20,9 @@ Deploying `backend/main.py` on **Render** (or another HTTPS Python host) gives y
 **Do not assume Render's free temporary filesystem stores SQLite data permanently.**
 
 - **Render Free Web Services** use an **ephemeral filesystem** — any local SQLite file (`./data/systempulse.db`) is wiped when the container restarts, sleeps, or redeploys. That causes previously registered users to disappear after updates.
-- **PostgreSQL via `DATABASE_URL` (Recommended)**: Configuring `DATABASE_URL` (using Render PostgreSQL via `render.yaml`, Neon, or Supabase) stores all user accounts, password hashes, devices, and metrics externally so they survive every GitHub push, redeploy, and container restart.
+- **Neon PostgreSQL via `DATABASE_URL` (Recommended)**: Configuring `DATABASE_URL` with your Neon connection string (`?sslmode=require`, either pooled `-pooler` or direct) stores all user accounts, password hashes, devices, and metrics externally in Neon so they survive every GitHub push, redeploy, and container restart.
 - **Render Persistent Disk (Alternative)**: Mounting a disk at `/var/data` (`RENDER_DISK_PATH=/var/data` or `SYSTEMPULSE_DB_PATH=/var/data/systempulse.db`) on a paid Starter plan also preserves SQLite across restarts.
-- `backend/db.py` checks `is_ephemeral_render_filesystem()` on startup, exposes `database_backend` and `storage_mode` on `GET /health`, and can enforce strict persistence with `SYSTEMPULSE_REQUIRE_PERSISTENT_DB=true`.
+- `backend/db.py` checks `is_ephemeral_render_filesystem()` on startup, exposes `database_backend` and `storage_mode` on `GET /health` (plus live SQL connectivity check on `GET /health?check_db=true`), and enforces strict persistence when `SYSTEMPULSE_REQUIRE_PERSISTENT_DB=true`.
 
 See [docs/DATABASE_PERSISTENCE.md](DATABASE_PERSISTENCE.md) for the complete migration, backup, and zero-data-loss deployment guide.
 
@@ -43,16 +43,18 @@ See [docs/DATABASE_PERSISTENCE.md](DATABASE_PERSISTENCE.md) for the complete mig
 
 ---
 
-## 4. Deploy to Render (Step-by-Step)
+## 4. Deploy to Render + Neon PostgreSQL (Step-by-Step)
 
-### Option A: Using `render.yaml` Blueprint (PostgreSQL Attached Automatically)
-1. Push your repository to GitHub (`https://github.com/Johnwickx812/systempulse-system-monitor`).
-2. Log in to [render.com](https://render.com/) → **New +** → **Blueprint**.
-3. Connect `Johnwickx812/systempulse-system-monitor`. Render reads `render.yaml` automatically, provisions `systempulse-db` (PostgreSQL), and injects `DATABASE_URL` + `SYSTEMPULSE_REQUIRE_PERSISTENT_DB=true`.
-4. Click **Apply** and verify `GET /health` returns `"storage_mode": "persistent"` and `"database_backend": "postgresql"`.
+### Option A: Using `render.yaml` Blueprint + Neon PostgreSQL
+1. In your **Neon Console**, copy the project connection string (`postgresql://neondb_owner:...@...-pooler.<region>.aws.neon.tech/neondb?sslmode=require`). Both Neon's **pooled** (`-pooler`) and **direct** SSL URLs are supported cleanly (`psycopg` v3 with `sslmode=require`, `pool_pre_ping=True`, `pool_recycle=280`, and `prepare_threshold=None` for PgBouncer compatibility).
+2. Log in to [render.com](https://render.com/) → **New +** → **Blueprint** and connect `Johnwickx812/systempulse-system-monitor`.
+3. `render.yaml` configures `DATABASE_URL` with `sync: false` and `SYSTEMPULSE_REQUIRE_PERSISTENT_DB=true` (and no conflicting Render PostgreSQL database). When prompted (or in **Service → Environment**), paste your Neon `DATABASE_URL`.
+4. Click **Apply** and verify:
+   - `GET /health` -> `{"status": "ok", "storage_mode": "persistent", "database_backend": "postgresql"}`
+   - `GET /health?check_db=true` -> includes `"database_connected": true`
 
-### Option B: Manual Render Web Service + External Free PostgreSQL (Neon / Supabase)
-1. Provision a PostgreSQL database (Neon, Supabase, or Render PostgreSQL) and copy its connection string (`postgresql://...`).
+### Option B: Manual Render Web Service + Neon PostgreSQL
+1. Copy your Neon connection string (`postgresql://...sslmode=require`).
 2. On Render: **New +** → **Web Service** → Connect `Johnwickx812/systempulse-system-monitor`.
 3. Configure:
    - **Runtime**: `Python 3`
@@ -60,9 +62,9 @@ See [docs/DATABASE_PERSISTENCE.md](DATABASE_PERSISTENCE.md) for the complete mig
    - **Start Command**: `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`
    - **Health Check Path**: `/health`
 4. Add Environment Variables:
-   - `DATABASE_URL=postgresql://...`
+   - `DATABASE_URL=<your-neon-postgresql-connection-string>`
    - `SYSTEMPULSE_REQUIRE_PERSISTENT_DB=true`
-   *(Alternatively, on a paid Starter plan without PostgreSQL, attach a Persistent Disk mounted at `/var/data` and set `SYSTEMPULSE_DB_PATH=/var/data/systempulse.db` and `RENDER_DISK_PATH=/var/data`.)*
+   - Make sure no Render-managed `DATABASE_URL` from an unused Render PostgreSQL database overrides Neon.
 5. Deploy and copy your live HTTPS URL (for example `https://systempulse-system-monitor.onrender.com`).
 
 ---

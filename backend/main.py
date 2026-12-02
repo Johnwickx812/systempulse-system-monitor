@@ -32,6 +32,7 @@ from backend.db import (  # noqa: E402
     is_ephemeral_render_filesystem,
     resolve_backend_db_target,
 )
+from sqlalchemy import text  # noqa: E402
 from config import get_database_backend_info  # noqa: E402
 from backend.schemas import (  # noqa: E402
     CreateAgentRequest,
@@ -41,11 +42,13 @@ from backend.schemas import (  # noqa: E402
     RegisterRequest,
 )
 from database import (  # noqa: E402
+    DatabaseError,
     authenticate_remote_agent_token,
     cleanup_old_records,
     create_remote_agent,
     create_user_session,
     get_alert_history,
+    get_connection,
     get_device_for_user,
     get_metrics_history,
     get_monitoring_config,
@@ -120,14 +123,25 @@ def create_app() -> FastAPI:
     )
 
     @application.get("/health")
-    def health_check() -> dict[str, Any]:
+    def health_check(check_db: bool = Query(default=False)) -> dict[str, Any]:
         db_target = resolve_backend_db_target()
         db_info = get_database_backend_info()
-        return {
+        payload: dict[str, Any] = {
             "status": "ok",
             "storage_mode": "ephemeral_warning" if is_ephemeral_render_filesystem(db_target) else "persistent",
             "database_backend": db_info["backend"],
         }
+        if check_db:
+            try:
+                with get_connection(db_target) as conn:
+                    conn.execute(text("SELECT 1"))
+                payload["database_connected"] = True
+            except DatabaseError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Database connectivity check failed.",
+                ) from exc
+        return payload
 
     # ------------------------------------------------------------------
     # User Authentication Endpoints

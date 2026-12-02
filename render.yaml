@@ -1,18 +1,13 @@
-# Render Blueprint for SystemPulse FastAPI Backend
+# Render Blueprint for SystemPulse FastAPI Backend (Neon PostgreSQL)
 # Persistent Storage Architecture:
-# - Uses PostgreSQL via DATABASE_URL so user accounts, password hashes, devices,
-#   and telemetry survive every GitHub push, redeploy, and container restart.
-# - Local Render container disk is ephemeral unless a paid Starter Persistent Disk
-#   (/var/data) or external PostgreSQL (Render Postgres, Neon, Supabase) is used.
-# - Note: Render's managed `free` PostgreSQL plan expires after 30 days; for
-#   long-term free hosting, attach an external PostgreSQL DATABASE_URL (e.g. Neon
-#   or Supabase) or upgrade the PostgreSQL database plan on Render.
-
-databases:
-  - name: systempulse-db
-    databaseName: systempulse
-    user: systempulse
-    plan: free
+# - Uses external Neon PostgreSQL via DATABASE_URL (`sync: false` so Render
+#   preserves the Neon connection string set in the Render Dashboard across
+#   code pushes and redeployments).
+# - The earlier Render-managed PostgreSQL `databases:` block was removed so
+#   Render does not provision a separate 30-day-expiring database or overwrite
+#   DATABASE_URL with a Render Postgres connection string.
+# - SYSTEMPULSE_REQUIRE_PERSISTENT_DB=true prevents silent fallback to Render's
+#   ephemeral container filesystem if DATABASE_URL is missing or misconfigured.
 
 services:
   - type: web
@@ -26,8 +21,6 @@ services:
       - key: PYTHON_VERSION
         value: 3.12.8
       - key: DATABASE_URL
-        fromDatabase:
-          name: systempulse-db
-          property: connectionString
+        sync: false
       - key: SYSTEMPULSE_REQUIRE_PERSISTENT_DB
         value: "true"
