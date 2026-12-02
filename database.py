@@ -1,7 +1,8 @@
-"""SQLite persistence layer for SystemPulse.
+"""Cross-database persistence layer for SystemPulse (SQLite and PostgreSQL).
 
-Handles schema initialization, transactions, parameterized queries, UTC timestamp
-conversion, user/device records, metric history, service status, alerts, and settings.
+Uses SQLAlchemy Core so every query runs cleanly and transactionally on both
+local SQLite (`data/systempulse.db`) and cloud PostgreSQL (`DATABASE_URL`),
+with versioned non-destructive migrations and verified pre-migration backups.
 """
 
 from __future__ import annotations
@@ -11,11 +12,15 @@ import hmac
 import json
 import platform
 import secrets
-import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator
+
+from sqlalchemy import Connection, Engine, Table, create_engine, delete, event, insert, select, update
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.exc import SQLAlchemyError
 
 from config import (
     DEFAULT_LINUX_SERVICES,
@@ -24,12 +29,25 @@ from config import (
     DEFAULT_THRESHOLDS,
     DEFAULT_WINDOWS_SERVICES,
     REMOTE_AGENT_ONLINE_WINDOW_SEC,
-    get_db_path,
+    get_database_url,
 )
+from db_schema import (
+    alert_history_table,
+    alert_states_table,
+    devices_table,
+    monitoring_config_table,
+    remote_agents_table,
+    remote_snapshots_table,
+    service_status_table,
+    system_metrics_table,
+    user_sessions_table,
+    users_table,
+)
+from migrations_manager import MigrationError, run_safe_migrations
 
 
 class DatabaseError(Exception):
-    """Raised when a SQLite database operation fails."""
+    """Raised when a SQLite or PostgreSQL database operation fails."""
 
 
 def utc_now_iso() -> str:
@@ -58,193 +76,100 @@ def default_services_for_os() -> list[str]:
     return list(DEFAULT_LINUX_SERVICES)
 
 
+def _sqlite_path_from_url(url: str) -> Path | None:
+    """Extract the filesystem Path from a sqlite:/// URL, if applicable."""
+    if url.startswith("sqlite:///"):
+        raw_path = url[len("sqlite:///") :]
+        if raw_path and raw_path != ":memory:":
+            return Path(raw_path)
+    return None
+
+
+@lru_cache(maxsize=16)
+def _get_engine(db_url: str) -> Engine:
+    """Create and cache a SQLAlchemy Engine for SQLite or PostgreSQL."""
+    if db_url.startswith("sqlite"):
+        sqlite_path = _sqlite_path_from_url(db_url)
+        if sqlite_path is not None:
+            sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+        engine = create_engine(
+            db_url,
+            connect_args={"timeout": 10.0, "check_same_thread": False},
+            future=True,
+        )
+
+        @event.listens_for(engine, "connect")
+        def _configure_sqlite(dbapi_conn: Any, _connection_record: Any) -> None:
+            cursor = dbapi_conn.cursor()
+            cursor.execute("PRAGMA foreign_keys = ON;")
+            cursor.execute("PRAGMA journal_mode = WAL;")
+            cursor.close()
+
+        return engine
+
+    return create_engine(
+        db_url,
+        pool_pre_ping=True,
+        pool_size=5,
+        max_overflow=10,
+        future=True,
+    )
+
+
+def get_engine(db_path: Path | str | None = None) -> Engine:
+    """Return the SQLAlchemy engine for the configured URL or explicit override."""
+    return _get_engine(get_database_url(db_path))
+
+
 @contextmanager
-def get_connection(db_path: Path | str | None = None) -> Iterator[sqlite3.Connection]:
-    """Provide a transactional SQLite connection with foreign keys enabled."""
-    path = Path(db_path) if db_path is not None else get_db_path()
+def get_connection(db_path: Path | str | None = None) -> Iterator[Connection]:
+    """Provide a transactional SQLAlchemy connection across SQLite and PostgreSQL."""
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(path), timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA journal_mode = WAL;")
-    except sqlite3.Error as exc:
-        raise DatabaseError(f"Unable to connect to SQLite database: {exc}") from exc
+        engine = get_engine(db_path)
+    except SQLAlchemyError as exc:
+        raise DatabaseError(f"Unable to initialize database engine: {exc}") from exc
 
     try:
-        yield conn
-        conn.commit()
-    except sqlite3.Error as exc:
-        conn.rollback()
+        with engine.begin() as conn:
+            yield conn
+    except SQLAlchemyError as exc:
         raise DatabaseError(f"Database transaction failed: {exc}") from exc
-    finally:
-        conn.close()
 
 
 def init_db(db_path: Path | str | None = None) -> None:
-    """Create all required tables and indexes if they do not already exist."""
-    schema_sql = """
-    CREATE TABLE IF NOT EXISTS users (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        full_name TEXT NOT NULL,
-        email TEXT NOT NULL UNIQUE,
-        password_hash TEXT NOT NULL,
-        password_salt TEXT NOT NULL,
-        created_at TEXT NOT NULL
-    );
+    """Run non-destructive, versioned schema migrations without deleting existing data."""
+    url = get_database_url(db_path)
+    sqlite_path = _sqlite_path_from_url(url)
+    try:
+        engine = _get_engine(url)
+        run_safe_migrations(engine, sqlite_path=sqlite_path)
+    except (MigrationError, SQLAlchemyError, OSError) as exc:
+        raise DatabaseError(f"Database initialization/migration failed: {exc}") from exc
 
-    CREATE TABLE IF NOT EXISTS user_sessions (
-        token_hash TEXT PRIMARY KEY,
-        user_id INTEGER NOT NULL,
-        created_at TEXT NOT NULL,
-        expires_at TEXT NOT NULL,
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
 
-    CREATE TABLE IF NOT EXISTS devices (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER NOT NULL,
-        hostname TEXT NOT NULL,
-        os_name TEXT NOT NULL,
-        os_version TEXT,
-        architecture TEXT,
-        manufacturer TEXT,
-        model TEXT,
-        processor TEXT,
-        cpu_cores INTEGER,
-        total_ram_bytes INTEGER,
-        os_username TEXT,
-        is_admin INTEGER NOT NULL DEFAULT 0,
-        boot_time_utc TEXT,
-        first_seen_at TEXT NOT NULL,
-        last_seen_at TEXT NOT NULL,
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-        UNIQUE (user_id, hostname, os_name)
-    );
-
-    CREATE TABLE IF NOT EXISTS system_metrics (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER NOT NULL,
-        device_id INTEGER NOT NULL,
-        recorded_at TEXT NOT NULL,
-        cpu_percent REAL NOT NULL,
-        ram_percent REAL NOT NULL,
-        ram_used_bytes INTEGER NOT NULL,
-        ram_total_bytes INTEGER NOT NULL,
-        disk_percent REAL,
-        disk_details_json TEXT,
-        net_bytes_sent INTEGER NOT NULL,
-        net_bytes_recv INTEGER NOT NULL,
-        net_upload_bps REAL NOT NULL,
-        net_download_bps REAL NOT NULL,
-        uptime_seconds INTEGER,
-        overall_status TEXT NOT NULL,
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-        FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_metrics_user_device_time
-        ON system_metrics (user_id, device_id, recorded_at DESC);
-
-    CREATE TABLE IF NOT EXISTS service_status (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER NOT NULL,
-        device_id INTEGER NOT NULL,
-        recorded_at TEXT NOT NULL,
-        service_name TEXT NOT NULL,
-        status TEXT NOT NULL,
-        details TEXT,
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-        FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_services_user_device_time
-        ON service_status (user_id, device_id, recorded_at DESC);
-
-    CREATE TABLE IF NOT EXISTS alert_history (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER NOT NULL,
-        device_id INTEGER NOT NULL,
-        created_at TEXT NOT NULL,
-        alert_type TEXT NOT NULL,
-        metric_or_service TEXT NOT NULL,
-        actual_value TEXT NOT NULL,
-        threshold_value TEXT NOT NULL,
-        severity TEXT NOT NULL,
-        message TEXT NOT NULL,
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-        FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_alerts_user_device_time
-        ON alert_history (user_id, device_id, created_at DESC);
-
-    CREATE TABLE IF NOT EXISTS alert_states (
-        user_id INTEGER NOT NULL,
-        device_id INTEGER NOT NULL,
-        target_key TEXT NOT NULL,
-        last_severity TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (user_id, device_id, target_key),
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-        FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS monitoring_config (
-        user_id INTEGER PRIMARY KEY,
-        cpu_warning REAL NOT NULL,
-        cpu_critical REAL NOT NULL,
-        ram_warning REAL NOT NULL,
-        ram_critical REAL NOT NULL,
-        disk_warning REAL NOT NULL,
-        disk_critical REAL NOT NULL,
-        refresh_interval_sec INTEGER NOT NULL,
-        auto_refresh INTEGER NOT NULL DEFAULT 0,
-        retention_days INTEGER NOT NULL,
-        monitored_services TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS remote_agents (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER NOT NULL,
-        device_id INTEGER,
-        agent_name TEXT NOT NULL,
-        machine_fingerprint TEXT,
-        token_hash TEXT NOT NULL UNIQUE,
-        token_prefix TEXT NOT NULL,
-        last_seen_at TEXT,
-        created_at TEXT NOT NULL,
-        is_revoked INTEGER NOT NULL DEFAULT 0,
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-        FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE SET NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS remote_snapshots (
-        agent_id INTEGER PRIMARY KEY,
-        user_id INTEGER NOT NULL,
-        device_id INTEGER NOT NULL,
-        device_info_json TEXT NOT NULL,
-        snapshot_json TEXT NOT NULL,
-        services_json TEXT NOT NULL,
-        processes_json TEXT NOT NULL,
-        health_json TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        FOREIGN KEY (agent_id) REFERENCES remote_agents(id) ON DELETE CASCADE,
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-        FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
-    );
-    """
-    with get_connection(db_path) as conn:
-        conn.executescript(schema_sql)
-        cols = {row["name"] for row in conn.execute("PRAGMA table_info(remote_agents)").fetchall()}
-        if "machine_fingerprint" not in cols:
-            conn.execute("ALTER TABLE remote_agents ADD COLUMN machine_fingerprint TEXT")
+def _upsert(
+    conn: Connection,
+    table: Table,
+    values: dict[str, Any],
+    index_elements: list[str],
+    update_values: dict[str, Any],
+) -> None:
+    """Execute dialect-appropriate ON CONFLICT DO UPDATE for SQLite or PostgreSQL."""
+    if conn.dialect.name == "postgresql":
+        stmt = postgresql.insert(table).values(**values).on_conflict_do_update(
+            index_elements=index_elements,
+            set_=update_values,
+        )
+    else:
+        stmt = sqlite.insert(table).values(**values).on_conflict_do_update(
+            index_elements=index_elements,
+            set_=update_values,
+        )
+    conn.execute(stmt)
 
 
 # ---------------------------------------------------------------------------
-# User queries
+# User & session queries
 # ---------------------------------------------------------------------------
 
 def create_user(
@@ -259,37 +184,31 @@ def create_user(
     services_json = json.dumps(default_services_for_os())
 
     with get_connection(db_path) as conn:
-        cursor = conn.execute(
-            """
-            INSERT INTO users (full_name, email, password_hash, password_salt, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (full_name, email.lower(), password_hash, password_salt, now),
-        )
-        user_id = int(cursor.lastrowid)
-        conn.execute(
-            """
-            INSERT INTO monitoring_config (
-                user_id, cpu_warning, cpu_critical, ram_warning, ram_critical,
-                disk_warning, disk_critical, refresh_interval_sec, auto_refresh,
-                retention_days, monitored_services, updated_at
+        res = conn.execute(
+            insert(users_table).values(
+                full_name=full_name,
+                email=email.lower(),
+                password_hash=password_hash,
+                password_salt=password_salt,
+                created_at=now,
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                user_id,
-                DEFAULT_THRESHOLDS["cpu_warning"],
-                DEFAULT_THRESHOLDS["cpu_critical"],
-                DEFAULT_THRESHOLDS["ram_warning"],
-                DEFAULT_THRESHOLDS["ram_critical"],
-                DEFAULT_THRESHOLDS["disk_warning"],
-                DEFAULT_THRESHOLDS["disk_critical"],
-                DEFAULT_REFRESH_INTERVAL_SEC,
-                0,
-                DEFAULT_RETENTION_DAYS,
-                services_json,
-                now,
-            ),
+        )
+        user_id = int(res.inserted_primary_key[0])
+        conn.execute(
+            insert(monitoring_config_table).values(
+                user_id=user_id,
+                cpu_warning=DEFAULT_THRESHOLDS["cpu_warning"],
+                cpu_critical=DEFAULT_THRESHOLDS["cpu_critical"],
+                ram_warning=DEFAULT_THRESHOLDS["ram_warning"],
+                ram_critical=DEFAULT_THRESHOLDS["ram_critical"],
+                disk_warning=DEFAULT_THRESHOLDS["disk_warning"],
+                disk_critical=DEFAULT_THRESHOLDS["disk_critical"],
+                refresh_interval_sec=DEFAULT_REFRESH_INTERVAL_SEC,
+                auto_refresh=0,
+                retention_days=DEFAULT_RETENTION_DAYS,
+                monitored_services=services_json,
+                updated_at=now,
+            )
         )
         return user_id
 
@@ -298,9 +217,8 @@ def get_user_by_email(email: str, db_path: Path | str | None = None) -> dict[str
     """Fetch a user record by normalized email address."""
     with get_connection(db_path) as conn:
         row = conn.execute(
-            "SELECT * FROM users WHERE email = ?",
-            (email.strip().lower(),),
-        ).fetchone()
+            select(users_table).where(users_table.c.email == email.strip().lower())
+        ).mappings().first()
         return dict(row) if row else None
 
 
@@ -308,9 +226,13 @@ def get_user_by_id(user_id: int, db_path: Path | str | None = None) -> dict[str,
     """Fetch public-safe user details by user ID."""
     with get_connection(db_path) as conn:
         row = conn.execute(
-            "SELECT id, full_name, email, created_at FROM users WHERE id = ?",
-            (user_id,),
-        ).fetchone()
+            select(
+                users_table.c.id,
+                users_table.c.full_name,
+                users_table.c.email,
+                users_table.c.created_at,
+            ).where(users_table.c.id == user_id)
+        ).mappings().first()
         return dict(row) if row else None
 
 
@@ -327,15 +249,18 @@ def create_user_session(
 
     with get_connection(db_path) as conn:
         conn.execute(
-            "DELETE FROM user_sessions WHERE user_id = ? AND expires_at < ?",
-            (user_id, now.isoformat()),
+            delete(user_sessions_table).where(
+                user_sessions_table.c.user_id == user_id,
+                user_sessions_table.c.expires_at < now.isoformat(),
+            )
         )
         conn.execute(
-            """
-            INSERT INTO user_sessions (token_hash, user_id, created_at, expires_at)
-            VALUES (?, ?, ?, ?)
-            """,
-            (token_hash, user_id, now.isoformat(), expires.isoformat()),
+            insert(user_sessions_table).values(
+                token_hash=token_hash,
+                user_id=user_id,
+                created_at=now.isoformat(),
+                expires_at=expires.isoformat(),
+            )
         )
     return raw_token
 
@@ -352,20 +277,27 @@ def get_user_by_session_token(
 
     with get_connection(db_path) as conn:
         row = conn.execute(
-            """
-            SELECT u.id, u.full_name, u.email, u.created_at, s.token_hash, s.expires_at
-            FROM user_sessions s
-            JOIN users u ON u.id = s.user_id
-            WHERE s.token_hash = ?
-            """,
-            (candidate_hash,),
-        ).fetchone()
+            select(
+                users_table.c.id,
+                users_table.c.full_name,
+                users_table.c.email,
+                users_table.c.created_at,
+                user_sessions_table.c.token_hash,
+                user_sessions_table.c.expires_at,
+            )
+            .select_from(
+                user_sessions_table.join(users_table, users_table.c.id == user_sessions_table.c.user_id)
+            )
+            .where(user_sessions_table.c.token_hash == candidate_hash)
+        ).mappings().first()
         if not row:
             return None
         if not hmac.compare_digest(row["token_hash"], candidate_hash):
             return None
         if row["expires_at"] < now_iso:
-            conn.execute("DELETE FROM user_sessions WHERE token_hash = ?", (candidate_hash,))
+            conn.execute(
+                delete(user_sessions_table).where(user_sessions_table.c.token_hash == candidate_hash)
+            )
             return None
 
     return {
@@ -382,7 +314,7 @@ def revoke_user_session(raw_token: str, db_path: Path | str | None = None) -> No
         return
     token_hash = hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
     with get_connection(db_path) as conn:
-        conn.execute("DELETE FROM user_sessions WHERE token_hash = ?", (token_hash,))
+        conn.execute(delete(user_sessions_table).where(user_sessions_table.c.token_hash == token_hash))
 
 
 # ---------------------------------------------------------------------------
@@ -401,66 +333,54 @@ def upsert_device(
 
     with get_connection(db_path) as conn:
         existing = conn.execute(
-            "SELECT id FROM devices WHERE user_id = ? AND hostname = ? AND os_name = ?",
-            (user_id, hostname, os_name),
-        ).fetchone()
+            select(devices_table.c.id).where(
+                devices_table.c.user_id == user_id,
+                devices_table.c.hostname == hostname,
+                devices_table.c.os_name == os_name,
+            )
+        ).first()
 
         if existing:
-            device_id = int(existing["id"])
+            device_id = int(existing[0])
             conn.execute(
-                """
-                UPDATE devices
-                SET os_version = ?, architecture = ?, manufacturer = ?, model = ?,
-                    processor = ?, cpu_cores = ?, total_ram_bytes = ?, os_username = ?,
-                    is_admin = ?, boot_time_utc = ?, last_seen_at = ?
-                WHERE id = ? AND user_id = ?
-                """,
-                (
-                    device_data.get("os_version"),
-                    device_data.get("architecture"),
-                    device_data.get("manufacturer"),
-                    device_data.get("model"),
-                    device_data.get("processor"),
-                    device_data.get("cpu_cores"),
-                    device_data.get("total_ram_bytes"),
-                    device_data.get("os_username"),
-                    1 if device_data.get("is_admin") else 0,
-                    device_data.get("boot_time_utc"),
-                    now,
-                    device_id,
-                    user_id,
-                ),
+                update(devices_table)
+                .where(devices_table.c.id == device_id, devices_table.c.user_id == user_id)
+                .values(
+                    os_version=device_data.get("os_version"),
+                    architecture=device_data.get("architecture"),
+                    manufacturer=device_data.get("manufacturer"),
+                    model=device_data.get("model"),
+                    processor=device_data.get("processor"),
+                    cpu_cores=device_data.get("cpu_cores"),
+                    total_ram_bytes=device_data.get("total_ram_bytes"),
+                    os_username=device_data.get("os_username"),
+                    is_admin=1 if device_data.get("is_admin") else 0,
+                    boot_time_utc=device_data.get("boot_time_utc"),
+                    last_seen_at=now,
+                )
             )
             return device_id
 
-        cursor = conn.execute(
-            """
-            INSERT INTO devices (
-                user_id, hostname, os_name, os_version, architecture,
-                manufacturer, model, processor, cpu_cores, total_ram_bytes,
-                os_username, is_admin, boot_time_utc, first_seen_at, last_seen_at
+        res = conn.execute(
+            insert(devices_table).values(
+                user_id=user_id,
+                hostname=hostname,
+                os_name=os_name,
+                os_version=device_data.get("os_version"),
+                architecture=device_data.get("architecture"),
+                manufacturer=device_data.get("manufacturer"),
+                model=device_data.get("model"),
+                processor=device_data.get("processor"),
+                cpu_cores=device_data.get("cpu_cores"),
+                total_ram_bytes=device_data.get("total_ram_bytes"),
+                os_username=device_data.get("os_username"),
+                is_admin=1 if device_data.get("is_admin") else 0,
+                boot_time_utc=device_data.get("boot_time_utc"),
+                first_seen_at=now,
+                last_seen_at=now,
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                user_id,
-                hostname,
-                os_name,
-                device_data.get("os_version"),
-                device_data.get("architecture"),
-                device_data.get("manufacturer"),
-                device_data.get("model"),
-                device_data.get("processor"),
-                device_data.get("cpu_cores"),
-                device_data.get("total_ram_bytes"),
-                device_data.get("os_username"),
-                1 if device_data.get("is_admin") else 0,
-                device_data.get("boot_time_utc"),
-                now,
-                now,
-            ),
         )
-        return int(cursor.lastrowid)
+        return int(res.inserted_primary_key[0])
 
 
 def get_device_for_user(
@@ -471,9 +391,11 @@ def get_device_for_user(
     """Return a device record belonging to the specified user."""
     with get_connection(db_path) as conn:
         row = conn.execute(
-            "SELECT * FROM devices WHERE id = ? AND user_id = ?",
-            (device_id, user_id),
-        ).fetchone()
+            select(devices_table).where(
+                devices_table.c.id == device_id,
+                devices_table.c.user_id == user_id,
+            )
+        ).mappings().first()
         return dict(row) if row else None
 
 
@@ -485,9 +407,8 @@ def get_monitoring_config(user_id: int, db_path: Path | str | None = None) -> di
     """Return monitoring thresholds and settings for a user, creating defaults if missing."""
     with get_connection(db_path) as conn:
         row = conn.execute(
-            "SELECT * FROM monitoring_config WHERE user_id = ?",
-            (user_id,),
-        ).fetchone()
+            select(monitoring_config_table).where(monitoring_config_table.c.user_id == user_id)
+        ).mappings().first()
 
         if row:
             cfg = dict(row)
@@ -501,28 +422,20 @@ def get_monitoring_config(user_id: int, db_path: Path | str | None = None) -> di
         now = utc_now_iso()
         default_svcs = default_services_for_os()
         conn.execute(
-            """
-            INSERT INTO monitoring_config (
-                user_id, cpu_warning, cpu_critical, ram_warning, ram_critical,
-                disk_warning, disk_critical, refresh_interval_sec, auto_refresh,
-                retention_days, monitored_services, updated_at
+            insert(monitoring_config_table).values(
+                user_id=user_id,
+                cpu_warning=DEFAULT_THRESHOLDS["cpu_warning"],
+                cpu_critical=DEFAULT_THRESHOLDS["cpu_critical"],
+                ram_warning=DEFAULT_THRESHOLDS["ram_warning"],
+                ram_critical=DEFAULT_THRESHOLDS["ram_critical"],
+                disk_warning=DEFAULT_THRESHOLDS["disk_warning"],
+                disk_critical=DEFAULT_THRESHOLDS["disk_critical"],
+                refresh_interval_sec=DEFAULT_REFRESH_INTERVAL_SEC,
+                auto_refresh=0,
+                retention_days=DEFAULT_RETENTION_DAYS,
+                monitored_services=json.dumps(default_svcs),
+                updated_at=now,
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                user_id,
-                DEFAULT_THRESHOLDS["cpu_warning"],
-                DEFAULT_THRESHOLDS["cpu_critical"],
-                DEFAULT_THRESHOLDS["ram_warning"],
-                DEFAULT_THRESHOLDS["ram_critical"],
-                DEFAULT_THRESHOLDS["disk_warning"],
-                DEFAULT_THRESHOLDS["disk_critical"],
-                DEFAULT_REFRESH_INTERVAL_SEC,
-                0,
-                DEFAULT_RETENTION_DAYS,
-                json.dumps(default_svcs),
-                now,
-            ),
         )
         return {
             "user_id": user_id,
@@ -548,29 +461,21 @@ def update_monitoring_config(
 
     with get_connection(db_path) as conn:
         conn.execute(
-            """
-            UPDATE monitoring_config
-            SET cpu_warning = ?, cpu_critical = ?,
-                ram_warning = ?, ram_critical = ?,
-                disk_warning = ?, disk_critical = ?,
-                refresh_interval_sec = ?, auto_refresh = ?,
-                retention_days = ?, monitored_services = ?, updated_at = ?
-            WHERE user_id = ?
-            """,
-            (
-                float(config_data["cpu_warning"]),
-                float(config_data["cpu_critical"]),
-                float(config_data["ram_warning"]),
-                float(config_data["ram_critical"]),
-                float(config_data["disk_warning"]),
-                float(config_data["disk_critical"]),
-                int(config_data["refresh_interval_sec"]),
-                1 if config_data.get("auto_refresh") else 0,
-                int(config_data["retention_days"]),
-                json.dumps(services),
-                now,
-                user_id,
-            ),
+            update(monitoring_config_table)
+            .where(monitoring_config_table.c.user_id == user_id)
+            .values(
+                cpu_warning=float(config_data["cpu_warning"]),
+                cpu_critical=float(config_data["cpu_critical"]),
+                ram_warning=float(config_data["ram_warning"]),
+                ram_critical=float(config_data["ram_critical"]),
+                disk_warning=float(config_data["disk_warning"]),
+                disk_critical=float(config_data["disk_critical"]),
+                refresh_interval_sec=int(config_data["refresh_interval_sec"]),
+                auto_refresh=1 if config_data.get("auto_refresh") else 0,
+                retention_days=int(config_data["retention_days"]),
+                monitored_services=json.dumps(services),
+                updated_at=now,
+            )
         )
 
 
@@ -589,35 +494,26 @@ def insert_system_metric(
     disk_details_json = json.dumps(metric.get("disk_partitions", []))
 
     with get_connection(db_path) as conn:
-        cursor = conn.execute(
-            """
-            INSERT INTO system_metrics (
-                user_id, device_id, recorded_at, cpu_percent, ram_percent,
-                ram_used_bytes, ram_total_bytes, disk_percent, disk_details_json,
-                net_bytes_sent, net_bytes_recv, net_upload_bps, net_download_bps,
-                uptime_seconds, overall_status
+        res = conn.execute(
+            insert(system_metrics_table).values(
+                user_id=user_id,
+                device_id=device_id,
+                recorded_at=recorded_at,
+                cpu_percent=float(metric["cpu_percent"]) if metric.get("cpu_percent") is not None else 0.0,
+                ram_percent=float(metric["ram_percent"]) if metric.get("ram_percent") is not None else 0.0,
+                ram_used_bytes=int(metric["ram_used_bytes"]),
+                ram_total_bytes=int(metric["ram_total_bytes"]),
+                disk_percent=float(metric["disk_percent"]) if metric.get("disk_percent") is not None else None,
+                disk_details_json=disk_details_json,
+                net_bytes_sent=int(metric["net_bytes_sent"]),
+                net_bytes_recv=int(metric["net_bytes_recv"]),
+                net_upload_bps=float(metric["net_upload_bps"]),
+                net_download_bps=float(metric["net_download_bps"]),
+                uptime_seconds=int(metric["uptime_seconds"]) if metric.get("uptime_seconds") is not None else None,
+                overall_status=str(metric["overall_status"]),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                user_id,
-                device_id,
-                recorded_at,
-                float(metric["cpu_percent"]) if metric.get("cpu_percent") is not None else 0.0,
-                float(metric["ram_percent"]) if metric.get("ram_percent") is not None else 0.0,
-                int(metric["ram_used_bytes"]),
-                int(metric["ram_total_bytes"]),
-                float(metric["disk_percent"]) if metric.get("disk_percent") is not None else None,
-                disk_details_json,
-                int(metric["net_bytes_sent"]),
-                int(metric["net_bytes_recv"]),
-                float(metric["net_upload_bps"]),
-                float(metric["net_download_bps"]),
-                int(metric["uptime_seconds"]) if metric.get("uptime_seconds") is not None else None,
-                str(metric["overall_status"]),
-            ),
         )
-        return int(cursor.lastrowid)
+        return int(res.inserted_primary_key[0])
 
 
 def get_latest_metric_timestamp(
@@ -628,18 +524,18 @@ def get_latest_metric_timestamp(
     """Return the UTC datetime of the most recent recorded metric for rate-limiting writes."""
     with get_connection(db_path) as conn:
         row = conn.execute(
-            """
-            SELECT recorded_at FROM system_metrics
-            WHERE user_id = ? AND device_id = ?
-            ORDER BY recorded_at DESC
-            LIMIT 1
-            """,
-            (user_id, device_id),
-        ).fetchone()
+            select(system_metrics_table.c.recorded_at)
+            .where(
+                system_metrics_table.c.user_id == user_id,
+                system_metrics_table.c.device_id == device_id,
+            )
+            .order_by(system_metrics_table.c.recorded_at.desc())
+            .limit(1)
+        ).first()
         if not row:
             return None
         try:
-            dt = datetime.fromisoformat(row["recorded_at"])
+            dt = datetime.fromisoformat(row[0])
             return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
         except ValueError:
             return None
@@ -653,26 +549,21 @@ def get_metrics_history(
     db_path: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     """Retrieve historical system metrics ordered oldest-to-newest for charting."""
-    query = "SELECT * FROM system_metrics WHERE user_id = ?"
-    params: list[Any] = [user_id]
+    stmt = select(system_metrics_table).where(system_metrics_table.c.user_id == user_id)
 
     if device_id is not None:
-        query += " AND device_id = ?"
-        params.append(device_id)
+        stmt = stmt.where(system_metrics_table.c.device_id == device_id)
 
     if hours is not None and hours > 0:
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
-        query += " AND recorded_at >= ?"
-        params.append(cutoff)
+        stmt = stmt.where(system_metrics_table.c.recorded_at >= cutoff)
 
-    query += " ORDER BY recorded_at DESC LIMIT ?"
-    params.append(limit)
+    stmt = stmt.order_by(system_metrics_table.c.recorded_at.desc()).limit(limit)
 
     with get_connection(db_path) as conn:
-        rows = conn.execute(query, params).fetchall()
+        rows = conn.execute(stmt).mappings().all()
 
-    results = [dict(r) for r in reversed(rows)]
-    return results
+    return [dict(r) for r in reversed(rows)]
 
 
 def insert_service_statuses(
@@ -686,24 +577,19 @@ def insert_service_statuses(
     if not services:
         return
     ts = recorded_at or utc_now_iso()
+    rows = [
+        {
+            "user_id": user_id,
+            "device_id": device_id,
+            "recorded_at": ts,
+            "service_name": str(item["name"]),
+            "status": str(item["status"]),
+            "details": str(item.get("details") or ""),
+        }
+        for item in services
+    ]
     with get_connection(db_path) as conn:
-        conn.executemany(
-            """
-            INSERT INTO service_status (user_id, device_id, recorded_at, service_name, status, details)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    user_id,
-                    device_id,
-                    ts,
-                    str(item["name"]),
-                    str(item["status"]),
-                    str(item.get("details") or ""),
-                )
-                for item in services
-            ],
-        )
+        conn.execute(insert(service_status_table), rows)
 
 
 def get_alert_states(
@@ -714,10 +600,12 @@ def get_alert_states(
     """Return the last recorded severity per target key for deduplicating alerts."""
     with get_connection(db_path) as conn:
         rows = conn.execute(
-            "SELECT target_key, last_severity FROM alert_states WHERE user_id = ? AND device_id = ?",
-            (user_id, device_id),
-        ).fetchall()
-    return {row["target_key"]: row["last_severity"] for row in rows}
+            select(alert_states_table.c.target_key, alert_states_table.c.last_severity).where(
+                alert_states_table.c.user_id == user_id,
+                alert_states_table.c.device_id == device_id,
+            )
+        ).all()
+    return {row[0]: row[1] for row in rows}
 
 
 def upsert_alert_state(
@@ -730,14 +618,18 @@ def upsert_alert_state(
     """Update the last known severity for an alert target."""
     now = utc_now_iso()
     with get_connection(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO alert_states (user_id, device_id, target_key, last_severity, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT (user_id, device_id, target_key)
-            DO UPDATE SET last_severity = excluded.last_severity, updated_at = excluded.updated_at
-            """,
-            (user_id, device_id, target_key, severity, now),
+        _upsert(
+            conn,
+            alert_states_table,
+            values={
+                "user_id": user_id,
+                "device_id": device_id,
+                "target_key": target_key,
+                "last_severity": severity,
+                "updated_at": now,
+            },
+            index_elements=["user_id", "device_id", "target_key"],
+            update_values={"last_severity": severity, "updated_at": now},
         )
 
 
@@ -750,27 +642,20 @@ def insert_alert(
     """Insert a new alert record into alert_history."""
     created_at = alert.get("created_at") or utc_now_iso()
     with get_connection(db_path) as conn:
-        cursor = conn.execute(
-            """
-            INSERT INTO alert_history (
-                user_id, device_id, created_at, alert_type, metric_or_service,
-                actual_value, threshold_value, severity, message
+        res = conn.execute(
+            insert(alert_history_table).values(
+                user_id=user_id,
+                device_id=device_id,
+                created_at=created_at,
+                alert_type=str(alert["alert_type"]),
+                metric_or_service=str(alert["metric_or_service"]),
+                actual_value=str(alert["actual_value"]),
+                threshold_value=str(alert["threshold_value"]),
+                severity=str(alert["severity"]),
+                message=str(alert["message"]),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                user_id,
-                device_id,
-                created_at,
-                str(alert["alert_type"]),
-                str(alert["metric_or_service"]),
-                str(alert["actual_value"]),
-                str(alert["threshold_value"]),
-                str(alert["severity"]),
-                str(alert["message"]),
-            ),
         )
-        return int(cursor.lastrowid)
+        return int(res.inserted_primary_key[0])
 
 
 def get_alert_history(
@@ -781,22 +666,18 @@ def get_alert_history(
     db_path: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch stored alert history ordered newest first."""
-    query = "SELECT * FROM alert_history WHERE user_id = ?"
-    params: list[Any] = [user_id]
+    stmt = select(alert_history_table).where(alert_history_table.c.user_id == user_id)
 
     if device_id is not None:
-        query += " AND device_id = ?"
-        params.append(device_id)
+        stmt = stmt.where(alert_history_table.c.device_id == device_id)
 
     if severity and severity != "ALL":
-        query += " AND severity = ?"
-        params.append(severity)
+        stmt = stmt.where(alert_history_table.c.severity == severity)
 
-    query += " ORDER BY created_at DESC LIMIT ?"
-    params.append(limit)
+    stmt = stmt.order_by(alert_history_table.c.created_at.desc()).limit(limit)
 
     with get_connection(db_path) as conn:
-        rows = conn.execute(query, params).fetchall()
+        rows = conn.execute(stmt).mappings().all()
     return [dict(r) for r in rows]
 
 
@@ -813,16 +694,15 @@ def cleanup_old_records(
     deleted: dict[str, int] = {}
 
     with get_connection(db_path) as conn:
-        for table, time_col in (
-            ("system_metrics", "recorded_at"),
-            ("service_status", "recorded_at"),
-            ("alert_history", "created_at"),
+        for name, table, time_col in (
+            ("system_metrics", system_metrics_table, system_metrics_table.c.recorded_at),
+            ("service_status", service_status_table, service_status_table.c.recorded_at),
+            ("alert_history", alert_history_table, alert_history_table.c.created_at),
         ):
-            cur = conn.execute(
-                f"DELETE FROM {table} WHERE user_id = ? AND {time_col} < ?",
-                (user_id, cutoff),
+            res = conn.execute(
+                delete(table).where(table.c.user_id == user_id, time_col < cutoff)
             )
-            deleted[table] = cur.rowcount
+            deleted[name] = int(res.rowcount or 0)
 
     return deleted
 
@@ -846,7 +726,7 @@ def create_remote_agent(
 
     If `machine_fingerprint` matches an existing active agent for this user, its
     credential is automatically rotated instead of creating duplicate device rows.
-    Only the SHA-256 hash and a short prefix are stored in SQLite.
+    Only the SHA-256 hash and a short prefix are stored in the database.
     """
     clean_name = agent_name.strip()
     if not clean_name:
@@ -861,35 +741,42 @@ def create_remote_agent(
     with get_connection(db_path) as conn:
         if clean_fp:
             existing = conn.execute(
-                """
-                SELECT id FROM remote_agents
-                WHERE user_id = ? AND machine_fingerprint = ? AND is_revoked = 0
-                """,
-                (user_id, clean_fp),
-            ).fetchone()
+                select(remote_agents_table.c.id).where(
+                    remote_agents_table.c.user_id == user_id,
+                    remote_agents_table.c.machine_fingerprint == clean_fp,
+                    remote_agents_table.c.is_revoked == 0,
+                )
+            ).first()
             if existing:
-                agent_id = int(existing["id"])
+                agent_id = int(existing[0])
                 conn.execute(
-                    """
-                    UPDATE remote_agents
-                    SET agent_name = ?, token_hash = ?, token_prefix = ?
-                    WHERE id = ? AND user_id = ?
-                    """,
-                    (clean_name, token_hash, token_prefix, agent_id, user_id),
+                    update(remote_agents_table)
+                    .where(
+                        remote_agents_table.c.id == agent_id,
+                        remote_agents_table.c.user_id == user_id,
+                    )
+                    .values(
+                        agent_name=clean_name,
+                        token_hash=token_hash,
+                        token_prefix=token_prefix,
+                    )
                 )
                 return agent_id, raw_token
 
-        cursor = conn.execute(
-            """
-            INSERT INTO remote_agents (
-                user_id, device_id, agent_name, machine_fingerprint,
-                token_hash, token_prefix, last_seen_at, created_at, is_revoked
+        res = conn.execute(
+            insert(remote_agents_table).values(
+                user_id=user_id,
+                device_id=None,
+                agent_name=clean_name,
+                machine_fingerprint=clean_fp,
+                token_hash=token_hash,
+                token_prefix=token_prefix,
+                last_seen_at=None,
+                created_at=now,
+                is_revoked=0,
             )
-            VALUES (?, NULL, ?, ?, ?, ?, NULL, ?, 0)
-            """,
-            (user_id, clean_name, clean_fp, token_hash, token_prefix, now),
         )
-        return int(cursor.lastrowid), raw_token
+        return int(res.inserted_primary_key[0]), raw_token
 
 
 def rotate_remote_agent_token(
@@ -903,15 +790,16 @@ def rotate_remote_agent_token(
     token_prefix = raw_token[:8]
 
     with get_connection(db_path) as conn:
-        cur = conn.execute(
-            """
-            UPDATE remote_agents
-            SET token_hash = ?, token_prefix = ?
-            WHERE id = ? AND user_id = ? AND is_revoked = 0
-            """,
-            (token_hash, token_prefix, agent_id, user_id),
+        res = conn.execute(
+            update(remote_agents_table)
+            .where(
+                remote_agents_table.c.id == agent_id,
+                remote_agents_table.c.user_id == user_id,
+                remote_agents_table.c.is_revoked == 0,
+            )
+            .values(token_hash=token_hash, token_prefix=token_prefix)
         )
-        if cur.rowcount <= 0:
+        if (res.rowcount or 0) <= 0:
             return False, None
         return True, raw_token
 
@@ -939,20 +827,32 @@ def list_remote_agents(
     db_path: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     """List remote agents belonging to a user with live connection status."""
-    query = """
-        SELECT ra.id, ra.user_id, ra.device_id, ra.agent_name, ra.machine_fingerprint,
-               ra.token_prefix, ra.last_seen_at, ra.created_at, ra.is_revoked,
-               d.hostname, d.os_name, d.os_version
-        FROM remote_agents ra
-        LEFT JOIN devices d ON d.id = ra.device_id
-        WHERE ra.user_id = ?
-    """
+    stmt = (
+        select(
+            remote_agents_table.c.id,
+            remote_agents_table.c.user_id,
+            remote_agents_table.c.device_id,
+            remote_agents_table.c.agent_name,
+            remote_agents_table.c.machine_fingerprint,
+            remote_agents_table.c.token_prefix,
+            remote_agents_table.c.last_seen_at,
+            remote_agents_table.c.created_at,
+            remote_agents_table.c.is_revoked,
+            devices_table.c.hostname,
+            devices_table.c.os_name,
+            devices_table.c.os_version,
+        )
+        .select_from(
+            remote_agents_table.outerjoin(devices_table, devices_table.c.id == remote_agents_table.c.device_id)
+        )
+        .where(remote_agents_table.c.user_id == user_id)
+    )
     if not include_revoked:
-        query += " AND ra.is_revoked = 0"
-    query += " ORDER BY ra.created_at DESC"
+        stmt = stmt.where(remote_agents_table.c.is_revoked == 0)
+    stmt = stmt.order_by(remote_agents_table.c.created_at.desc())
 
     with get_connection(db_path) as conn:
-        rows = conn.execute(query, (user_id,)).fetchall()
+        rows = conn.execute(stmt).mappings().all()
 
     agents: list[dict[str, Any]] = []
     for row in rows:
@@ -969,11 +869,12 @@ def revoke_remote_agent(
 ) -> bool:
     """Revoke a remote agent token owned by the specified user."""
     with get_connection(db_path) as conn:
-        cur = conn.execute(
-            "UPDATE remote_agents SET is_revoked = 1 WHERE id = ? AND user_id = ?",
-            (agent_id, user_id),
+        res = conn.execute(
+            update(remote_agents_table)
+            .where(remote_agents_table.c.id == agent_id, remote_agents_table.c.user_id == user_id)
+            .values(is_revoked=1)
         )
-        return cur.rowcount > 0
+        return (res.rowcount or 0) > 0
 
 
 def touch_remote_agent_heartbeat(
@@ -985,8 +886,9 @@ def touch_remote_agent_heartbeat(
     now = utc_now_iso()
     with get_connection(db_path) as conn:
         conn.execute(
-            "UPDATE remote_agents SET last_seen_at = ? WHERE id = ? AND user_id = ?",
-            (now, agent_id, user_id),
+            update(remote_agents_table)
+            .where(remote_agents_table.c.id == agent_id, remote_agents_table.c.user_id == user_id)
+            .values(last_seen_at=now)
         )
     return now
 
@@ -1001,9 +903,11 @@ def authenticate_remote_agent_token(
     candidate_hash = _hash_agent_token(raw_token.strip())
     with get_connection(db_path) as conn:
         row = conn.execute(
-            "SELECT * FROM remote_agents WHERE token_hash = ? AND is_revoked = 0",
-            (candidate_hash,),
-        ).fetchone()
+            select(remote_agents_table).where(
+                remote_agents_table.c.token_hash == candidate_hash,
+                remote_agents_table.c.is_revoked == 0,
+            )
+        ).mappings().first()
     if not row:
         return None
     if not hmac.compare_digest(row["token_hash"], candidate_hash):
@@ -1024,38 +928,42 @@ def save_remote_agent_snapshot(
 ) -> None:
     """Update remote agent heartbeat and persist its latest full snapshot JSON."""
     now = utc_now_iso()
+    dev_json = json.dumps(device_info)
+    snap_json = json.dumps(snapshot)
+    svc_json = json.dumps(services)
+    proc_json = json.dumps(processes)
+    health_json = json.dumps(health)
+
     with get_connection(db_path) as conn:
         conn.execute(
-            "UPDATE remote_agents SET device_id = ?, last_seen_at = ? WHERE id = ? AND user_id = ?",
-            (device_id, now, agent_id, user_id),
+            update(remote_agents_table)
+            .where(remote_agents_table.c.id == agent_id, remote_agents_table.c.user_id == user_id)
+            .values(device_id=device_id, last_seen_at=now)
         )
-        conn.execute(
-            """
-            INSERT INTO remote_snapshots (
-                agent_id, user_id, device_id, device_info_json, snapshot_json,
-                services_json, processes_json, health_json, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (agent_id) DO UPDATE SET
-                device_id = excluded.device_id,
-                device_info_json = excluded.device_info_json,
-                snapshot_json = excluded.snapshot_json,
-                services_json = excluded.services_json,
-                processes_json = excluded.processes_json,
-                health_json = excluded.health_json,
-                updated_at = excluded.updated_at
-            """,
-            (
-                agent_id,
-                user_id,
-                device_id,
-                json.dumps(device_info),
-                json.dumps(snapshot),
-                json.dumps(services),
-                json.dumps(processes),
-                json.dumps(health),
-                now,
-            ),
+        _upsert(
+            conn,
+            remote_snapshots_table,
+            values={
+                "agent_id": agent_id,
+                "user_id": user_id,
+                "device_id": device_id,
+                "device_info_json": dev_json,
+                "snapshot_json": snap_json,
+                "services_json": svc_json,
+                "processes_json": proc_json,
+                "health_json": health_json,
+                "updated_at": now,
+            },
+            index_elements=["agent_id"],
+            update_values={
+                "device_id": device_id,
+                "device_info_json": dev_json,
+                "snapshot_json": snap_json,
+                "services_json": svc_json,
+                "processes_json": proc_json,
+                "health_json": health_json,
+                "updated_at": now,
+            },
         )
 
 
@@ -1067,14 +975,23 @@ def get_remote_agent_snapshot(
     """Retrieve the latest stored snapshot for an authenticated user's remote agent."""
     with get_connection(db_path) as conn:
         row = conn.execute(
-            """
-            SELECT rs.*, ra.agent_name, ra.last_seen_at, ra.is_revoked
-            FROM remote_snapshots rs
-            JOIN remote_agents ra ON ra.id = rs.agent_id
-            WHERE rs.agent_id = ? AND rs.user_id = ? AND ra.is_revoked = 0
-            """,
-            (agent_id, user_id),
-        ).fetchone()
+            select(
+                remote_snapshots_table,
+                remote_agents_table.c.agent_name,
+                remote_agents_table.c.last_seen_at,
+                remote_agents_table.c.is_revoked,
+            )
+            .select_from(
+                remote_snapshots_table.join(
+                    remote_agents_table, remote_agents_table.c.id == remote_snapshots_table.c.agent_id
+                )
+            )
+            .where(
+                remote_snapshots_table.c.agent_id == agent_id,
+                remote_snapshots_table.c.user_id == user_id,
+                remote_agents_table.c.is_revoked == 0,
+            )
+        ).mappings().first()
     if not row:
         return None
     data = dict(row)

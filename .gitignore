@@ -19,7 +19,8 @@ env/
 *credentials*
 secrets.*
 
-# SQLite database files (never commit local data or user accounts)
+# SQLite database files and backups (never commit local data or user accounts)
+data/backups/
 data/*.db
 data/*.db-wal
 data/*.db-shm

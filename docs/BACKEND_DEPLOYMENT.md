@@ -15,13 +15,16 @@ Deploying `backend/main.py` on **Render** (or another HTTPS Python host) gives y
 
 ---
 
-## 2. Important Storage Warning on Render
+## 2. Persistent Storage Architecture (PostgreSQL Recommended)
 
 **Do not assume Render's free temporary filesystem stores SQLite data permanently.**
 
-- **Render Free Web Services** use an **ephemeral filesystem** — any SQLite file stored in `./data/systempulse.db` is wiped when the container restarts, sleeps, or redeploys.
-- **Render Persistent Disk** (configured in `render.yaml` at `/var/data/systempulse.db`) preserves SQLite data across restarts and redeploys, and requires a **paid Starter plan** (currently ~\$7/month + ~\$0.25/GB/month for disk).
-- `backend/db.py` checks `is_ephemeral_render_filesystem()` on startup and sets `/health` `"storage_mode": "ephemeral_warning"` if running on Render without a persistent disk mount.
+- **Render Free Web Services** use an **ephemeral filesystem** — any local SQLite file (`./data/systempulse.db`) is wiped when the container restarts, sleeps, or redeploys. That causes previously registered users to disappear after updates.
+- **PostgreSQL via `DATABASE_URL` (Recommended)**: Configuring `DATABASE_URL` (using Render PostgreSQL via `render.yaml`, Neon, or Supabase) stores all user accounts, password hashes, devices, and metrics externally so they survive every GitHub push, redeploy, and container restart.
+- **Render Persistent Disk (Alternative)**: Mounting a disk at `/var/data` (`RENDER_DISK_PATH=/var/data` or `SYSTEMPULSE_DB_PATH=/var/data/systempulse.db`) on a paid Starter plan also preserves SQLite across restarts.
+- `backend/db.py` checks `is_ephemeral_render_filesystem()` on startup, exposes `database_backend` and `storage_mode` on `GET /health`, and can enforce strict persistence with `SYSTEMPULSE_REQUIRE_PERSISTENT_DB=true`.
+
+See [docs/DATABASE_PERSISTENCE.md](DATABASE_PERSISTENCE.md) for the complete migration, backup, and zero-data-loss deployment guide.
 
 ---
 
@@ -42,23 +45,25 @@ Deploying `backend/main.py` on **Render** (or another HTTPS Python host) gives y
 
 ## 4. Deploy to Render (Step-by-Step)
 
-### Option A: Using `render.yaml` Blueprint (Recommended with Persistent Disk)
+### Option A: Using `render.yaml` Blueprint (PostgreSQL Attached Automatically)
 1. Push your repository to GitHub (`https://github.com/Johnwickx812/systempulse-system-monitor`).
 2. Log in to [render.com](https://render.com/) → **New +** → **Blueprint**.
-3. Connect `Johnwickx812/systempulse-system-monitor`. Render reads `render.yaml` automatically.
-4. Review the **Starter** plan + `/var/data` persistent disk (`SYSTEMPULSE_DB_PATH=/var/data/systempulse.db`) and click **Apply**.
+3. Connect `Johnwickx812/systempulse-system-monitor`. Render reads `render.yaml` automatically, provisions `systempulse-db` (PostgreSQL), and injects `DATABASE_URL` + `SYSTEMPULSE_REQUIRE_PERSISTENT_DB=true`.
+4. Click **Apply** and verify `GET /health` returns `"storage_mode": "persistent"` and `"database_backend": "postgresql"`.
 
-### Option B: Manual Render Web Service Setup
-1. **New +** → **Web Service** → Connect `Johnwickx812/systempulse-system-monitor`.
-2. Configure:
+### Option B: Manual Render Web Service + External Free PostgreSQL (Neon / Supabase)
+1. Provision a PostgreSQL database (Neon, Supabase, or Render PostgreSQL) and copy its connection string (`postgresql://...`).
+2. On Render: **New +** → **Web Service** → Connect `Johnwickx812/systempulse-system-monitor`.
+3. Configure:
    - **Runtime**: `Python 3`
    - **Build Command**: `pip install --upgrade pip && pip install -r backend/requirements.txt`
    - **Start Command**: `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`
    - **Health Check Path**: `/health`
-3. Add a **Persistent Disk** mounted at `/var/data` and set Environment Variable:
-   - `SYSTEMPULSE_DB_PATH=/var/data/systempulse.db`
-   - `RENDER_DISK_PATH=/var/data`
-4. Deploy and copy your live HTTPS URL (for example `https://systempulse-backend.onrender.com`).
+4. Add Environment Variables:
+   - `DATABASE_URL=postgresql://...`
+   - `SYSTEMPULSE_REQUIRE_PERSISTENT_DB=true`
+   *(Alternatively, on a paid Starter plan without PostgreSQL, attach a Persistent Disk mounted at `/var/data` and set `SYSTEMPULSE_DB_PATH=/var/data/systempulse.db` and `RENDER_DISK_PATH=/var/data`.)*
+5. Deploy and copy your live HTTPS URL (for example `https://systempulse-system-monitor.onrender.com`).
 
 ---
 

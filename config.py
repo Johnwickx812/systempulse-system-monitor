@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import urllib.parse
 from pathlib import Path
 
 # Base directory of the SystemPulse project
@@ -85,19 +86,98 @@ def get_db_path() -> Path:
 
     Priority:
       1. SYSTEMPULSE_DB_PATH environment variable
-      2. Default local data/systempulse.db (if writable)
-      3. OS temp directory fallback when deployed on read-only app mounts
+      2. RENDER_DISK_PATH/systempulse.db (if Render persistent disk is mounted)
+      3. Default local data/systempulse.db (if writable)
+      4. OS temp directory fallback when deployed on read-only app mounts
     """
     env_db_path = os.environ.get("SYSTEMPULSE_DB_PATH")
     if env_db_path:
         path = Path(env_db_path)
         return path if path.is_absolute() else (BASE_DIR / path)
 
+    render_disk = os.environ.get("RENDER_DISK_PATH")
+    if render_disk:
+        return Path(render_disk) / "systempulse.db"
+
     default_path = BASE_DIR / "data" / "systempulse.db"
     if _is_dir_writable(default_path.parent):
         return default_path
 
     return Path(tempfile.gettempdir()) / "systempulse" / "systempulse.db"
+
+
+def get_configured_database_url() -> str | None:
+    """Read DATABASE_URL from environment variables or Streamlit secrets without falling back to SQLite."""
+    env_url = os.environ.get("DATABASE_URL", "").strip()
+    if env_url:
+        return env_url
+    try:
+        import streamlit as st
+
+        secret_url = str(st.secrets.get("DATABASE_URL", "")).strip()
+        if secret_url:
+            return secret_url
+    except Exception:
+        pass
+    return None
+
+
+def normalize_database_url(raw_url: str) -> str:
+    """Normalize PostgreSQL and SQLite URLs for SQLAlchemy + psycopg v3."""
+    url = raw_url.strip()
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
+def get_database_url(db_path: Path | str | None = None) -> str:
+    """Return the active SQLAlchemy database URL.
+
+    - If an explicit `db_path` (or URL) is passed, use it directly.
+    - Otherwise, if `DATABASE_URL` is configured, use it (never silently fallback to SQLite).
+    - Otherwise, use the resolved local SQLite path.
+    """
+    if db_path is not None:
+        raw = str(db_path)
+        if "://" in raw:
+            return normalize_database_url(raw)
+        resolved = Path(raw).resolve()
+        return f"sqlite:///{resolved.as_posix()}"
+
+    configured_url = get_configured_database_url()
+    if configured_url:
+        return normalize_database_url(configured_url)
+
+    sqlite_path = get_db_path().resolve()
+    return f"sqlite:///{sqlite_path.as_posix()}"
+
+
+def redact_database_url(url: str) -> str:
+    """Mask passwords in database URLs before logging or displaying."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.password:
+            user = parsed.username or ""
+            host = parsed.hostname or ""
+            port = f":{parsed.port}" if parsed.port else ""
+            netloc = f"{user}:***@{host}{port}"
+            return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+    except ValueError:
+        pass
+    return url
+
+
+def get_database_backend_info() -> dict[str, object]:
+    """Return non-sensitive metadata describing the active database configuration."""
+    url = get_database_url()
+    is_postgres = url.startswith("postgresql")
+    return {
+        "backend": "postgresql" if is_postgres else "sqlite",
+        "target": redact_database_url(url),
+        "is_postgresql": is_postgres,
+    }
 
 
 # Default DB path resolved at import time (use get_db_path() for dynamic overrides)

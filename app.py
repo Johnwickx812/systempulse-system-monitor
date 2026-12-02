@@ -539,13 +539,14 @@ def main() -> None:
     )
     inject_custom_css()
 
-    try:
-        init_db()
-    except DatabaseError as exc:
-        st.error(f"Database initialization error: {exc}")
-        st.stop()
-
     backend_client = _get_backend_client()
+    if backend_client is None:
+        try:
+            init_db()
+        except DatabaseError as exc:
+            st.error(f"Database initialization error: {exc}")
+            st.stop()
+
     user = st.session_state.get("authenticated_user")
     backend_token = st.session_state.get("backend_access_token")
 

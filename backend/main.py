@@ -30,8 +30,9 @@ from auth import authenticate_user, register_user  # noqa: E402
 from backend.db import (  # noqa: E402
     initialize_backend_database,
     is_ephemeral_render_filesystem,
-    resolve_backend_db_path,
+    resolve_backend_db_target,
 )
+from config import get_database_backend_info  # noqa: E402
 from backend.schemas import (  # noqa: E402
     CreateAgentRequest,
     IngestPayload,
@@ -80,8 +81,8 @@ def _extract_bearer_token(authorization: str | None) -> str:
 def get_current_user(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     """Dependency enforcing authenticated user sessions on dashboard API routes."""
     raw_token = _extract_bearer_token(authorization)
-    db_path = resolve_backend_db_path()
-    user = get_user_by_session_token(raw_token, db_path=db_path)
+    db_target = resolve_backend_db_target()
+    user = get_user_by_session_token(raw_token, db_path=db_target)
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -93,8 +94,8 @@ def get_current_user(authorization: str | None = Header(default=None)) -> dict[s
 def get_current_agent(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     """Dependency enforcing authenticated device Bearer tokens on agent routes."""
     raw_token = _extract_bearer_token(authorization)
-    db_path = resolve_backend_db_path()
-    agent = authenticate_remote_agent_token(raw_token, db_path=db_path)
+    db_target = resolve_backend_db_target()
+    agent = authenticate_remote_agent_token(raw_token, db_path=db_target)
     if agent is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -120,10 +121,12 @@ def create_app() -> FastAPI:
 
     @application.get("/health")
     def health_check() -> dict[str, Any]:
-        db_path = resolve_backend_db_path()
+        db_target = resolve_backend_db_target()
+        db_info = get_database_backend_info()
         return {
             "status": "ok",
-            "storage_mode": "ephemeral_warning" if is_ephemeral_render_filesystem(db_path) else "persistent",
+            "storage_mode": "ephemeral_warning" if is_ephemeral_render_filesystem(db_target) else "persistent",
+            "database_backend": db_info["backend"],
         }
 
     # ------------------------------------------------------------------
@@ -132,13 +135,13 @@ def create_app() -> FastAPI:
 
     @application.post("/api/v1/auth/register", status_code=status.HTTP_201_CREATED)
     def api_register(body: RegisterRequest) -> dict[str, Any]:
-        db_path = resolve_backend_db_path()
+        db_target = resolve_backend_db_target()
         ok, msg, user_id = register_user(
             full_name=body.full_name,
             email=body.email,
             password=body.password,
             confirm_password=body.confirm_password,
-            db_path=db_path,
+            db_path=db_target,
         )
         if not ok:
             code = status.HTTP_409_CONFLICT if "already exists" in msg.lower() else status.HTTP_400_BAD_REQUEST
@@ -147,17 +150,17 @@ def create_app() -> FastAPI:
 
     @application.post("/api/v1/auth/login")
     def api_login(body: LoginRequest) -> dict[str, Any]:
-        db_path = resolve_backend_db_path()
-        ok, msg, user = authenticate_user(email=body.email, password=body.password, db_path=db_path)
+        db_target = resolve_backend_db_target()
+        ok, msg, user = authenticate_user(email=body.email, password=body.password, db_path=db_target)
         if not ok or user is None:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=msg)
-        access_token = create_user_session(user["id"], db_path=db_path)
+        access_token = create_user_session(user["id"], db_path=db_target)
         return {"message": msg, "access_token": access_token, "token_type": "bearer", "user": user}
 
     @application.post("/api/v1/auth/logout")
     def api_logout(authorization: str | None = Header(default=None)) -> dict[str, str]:
         token = _extract_bearer_token(authorization)
-        revoke_user_session(token, db_path=resolve_backend_db_path())
+        revoke_user_session(token, db_path=resolve_backend_db_target())
         return {"message": "Logged out."}
 
     @application.get("/api/v1/auth/me")
@@ -170,7 +173,7 @@ def create_app() -> FastAPI:
 
     @application.get("/api/v1/config")
     def api_get_config(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
-        return get_monitoring_config(current_user["id"], db_path=resolve_backend_db_path())
+        return get_monitoring_config(current_user["id"], db_path=resolve_backend_db_target())
 
     @application.put("/api/v1/config")
     def api_update_config(
@@ -183,15 +186,15 @@ def create_app() -> FastAPI:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Invalid service names: {', '.join(invalid_svcs)}",
             )
-        db_path = resolve_backend_db_path()
-        update_monitoring_config(current_user["id"], body.model_dump(), db_path=db_path)
-        return get_monitoring_config(current_user["id"], db_path=db_path)
+        db_target = resolve_backend_db_target()
+        update_monitoring_config(current_user["id"], body.model_dump(), db_path=db_target)
+        return get_monitoring_config(current_user["id"], db_path=db_target)
 
     @application.post("/api/v1/retention/cleanup")
     def api_cleanup(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
-        db_path = resolve_backend_db_path()
-        cfg = get_monitoring_config(current_user["id"], db_path=db_path)
-        deleted = cleanup_old_records(current_user["id"], int(cfg["retention_days"]), db_path=db_path)
+        db_target = resolve_backend_db_target()
+        cfg = get_monitoring_config(current_user["id"], db_path=db_target)
+        deleted = cleanup_old_records(current_user["id"], int(cfg["retention_days"]), db_path=db_target)
         return {"retention_days": cfg["retention_days"], "deleted": deleted}
 
     # ------------------------------------------------------------------
@@ -201,7 +204,7 @@ def create_app() -> FastAPI:
     @application.get("/api/devices")
     @application.get("/api/v1/agents")
     def api_list_devices(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
-        agents = list_remote_agents(current_user["id"], db_path=resolve_backend_db_path())
+        agents = list_remote_agents(current_user["id"], db_path=resolve_backend_db_target())
         return {"devices": agents, "agents": agents}
 
     @application.post("/api/devices/register", status_code=status.HTTP_201_CREATED)
@@ -214,7 +217,7 @@ def create_app() -> FastAPI:
             current_user["id"],
             body.agent_name,
             machine_fingerprint=body.machine_fingerprint,
-            db_path=resolve_backend_db_path(),
+            db_path=resolve_backend_db_target(),
         )
         return {
             "agent_id": agent_id,
@@ -230,7 +233,7 @@ def create_app() -> FastAPI:
         ok, new_token = rotate_remote_agent_token(
             current_user["id"],
             agent_id,
-            db_path=resolve_backend_db_path(),
+            db_path=resolve_backend_db_target(),
         )
         if not ok or not new_token:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Active device not found.")
@@ -241,7 +244,7 @@ def create_app() -> FastAPI:
         last_seen_at = touch_remote_agent_heartbeat(
             agent_id=int(current_agent["id"]),
             user_id=int(current_agent["user_id"]),
-            db_path=resolve_backend_db_path(),
+            db_path=resolve_backend_db_target(),
         )
         return {
             "status": "ok",
@@ -255,7 +258,7 @@ def create_app() -> FastAPI:
         agent_id: int,
         current_user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, str]:
-        revoked = revoke_remote_agent(current_user["id"], agent_id, db_path=resolve_backend_db_path())
+        revoked = revoke_remote_agent(current_user["id"], agent_id, db_path=resolve_backend_db_target())
         if not revoked:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent not found.")
         return {"message": "Agent token revoked."}
@@ -265,7 +268,7 @@ def create_app() -> FastAPI:
         agent_id: int,
         current_user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
-        snap = get_remote_agent_snapshot(current_user["id"], agent_id, db_path=resolve_backend_db_path())
+        snap = get_remote_agent_snapshot(current_user["id"], agent_id, db_path=resolve_backend_db_target())
         if snap is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -281,11 +284,11 @@ def create_app() -> FastAPI:
         limit: int = Query(default=500, ge=1, le=5000),
         current_user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
-        db_path = resolve_backend_db_path()
-        device = get_device_for_user(current_user["id"], device_id, db_path=db_path)
+        db_target = resolve_backend_db_target()
+        device = get_device_for_user(current_user["id"], device_id, db_path=db_target)
         if device is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found.")
-        metrics = get_metrics_history(current_user["id"], device_id=device_id, hours=hours, limit=limit, db_path=db_path)
+        metrics = get_metrics_history(current_user["id"], device_id=device_id, hours=hours, limit=limit, db_path=db_target)
         return {"device_id": device_id, "metrics": metrics}
 
     @application.get("/api/v1/devices/{device_id}/alerts")
@@ -295,8 +298,8 @@ def create_app() -> FastAPI:
         limit: int = Query(default=200, ge=1, le=5000),
         current_user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
-        db_path = resolve_backend_db_path()
-        device = get_device_for_user(current_user["id"], device_id, db_path=db_path)
+        db_target = resolve_backend_db_target()
+        device = get_device_for_user(current_user["id"], device_id, db_path=db_target)
         if device is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found.")
         alerts = get_alert_history(
@@ -304,7 +307,7 @@ def create_app() -> FastAPI:
             device_id=device_id,
             severity=severity,
             limit=limit,
-            db_path=db_path,
+            db_path=db_target,
         )
         return {"device_id": device_id, "alerts": alerts}
 
@@ -323,7 +326,7 @@ def create_app() -> FastAPI:
         status_code, result = process_ingest_payload(
             raw_token,
             body.model_dump(),
-            db_path=resolve_backend_db_path(),
+            db_path=resolve_backend_db_target(),
         )
         if status_code != status.HTTP_200_OK:
             raise HTTPException(status_code=status_code, detail=result.get("error", "Ingest rejected"))

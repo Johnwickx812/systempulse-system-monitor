@@ -1,23 +1,33 @@
 # Render Blueprint for SystemPulse FastAPI Backend
-# Note: Persistent disk (`disk:`) on Render requires a paid Starter web service plan.
-# Render's free web service filesystem is temporary and resets on restarts/redeploys.
+# Persistent Storage Architecture:
+# - Uses PostgreSQL via DATABASE_URL so user accounts, password hashes, devices,
+#   and telemetry survive every GitHub push, redeploy, and container restart.
+# - Local Render container disk is ephemeral unless a paid Starter Persistent Disk
+#   (/var/data) or external PostgreSQL (Render Postgres, Neon, Supabase) is used.
+# - Note: Render's managed `free` PostgreSQL plan expires after 30 days; for
+#   long-term free hosting, attach an external PostgreSQL DATABASE_URL (e.g. Neon
+#   or Supabase) or upgrade the PostgreSQL database plan on Render.
+
+databases:
+  - name: systempulse-db
+    databaseName: systempulse
+    user: systempulse
+    plan: free
 
 services:
   - type: web
     name: systempulse-backend
     runtime: python
-    plan: starter
+    plan: free
     buildCommand: pip install --upgrade pip && pip install -r backend/requirements.txt
     startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.8
-      - key: SYSTEMPULSE_DB_PATH
-        value: /var/data/systempulse.db
-      - key: RENDER_DISK_PATH
-        value: /var/data
-    disk:
-      name: systempulse-data
-      mountPath: /var/data
-      sizeGB: 1
+      - key: DATABASE_URL
+        fromDatabase:
+          name: systempulse-db
+          property: connectionString
+      - key: SYSTEMPULSE_REQUIRE_PERSISTENT_DB
+        value: "true"

@@ -136,7 +136,7 @@ def test_automatic_registration_rotation_reconnect_revocation_and_discovery(tmp_
         # 3. Simulate disconnection (age last_seen_at > 120s -> Offline) then reconnect
         old_ts = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
         with get_connection(db_file) as conn:
-            conn.execute("UPDATE remote_agents SET last_seen_at = ? WHERE id = ?", (old_ts, creds2["agent_id"]))
+            conn.exec_driver_sql("UPDATE remote_agents SET last_seen_at = ? WHERE id = ?", (old_ts, creds2["agent_id"]))
         assert bc.list_agents(user_tok)[0]["connection_status"] == "Offline"
 
         send_heartbeat(base_url, creds2["device_token"])

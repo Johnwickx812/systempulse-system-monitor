@@ -309,16 +309,15 @@ http://127.0.0.1:8501
 
 ## Database Explanation
 
-- **Why SQLite is used**: SQLite is built into Python (`sqlite3`), requires no separate database server, and stores all history in a single local file (`data/systempulse.db`).
+- **Local vs Cloud Persistence**: SystemPulse uses SQLAlchemy Core (`db_schema.py`, `database.py`) to run on **SQLite** locally (`data/systempulse.db`, zero setup) and **PostgreSQL** (`DATABASE_URL`) in cloud deployments (Render + Streamlit Community Cloud) so user accounts, password hashes, devices, and telemetry survive redeployments and restarts. SystemPulse never silently switches from PostgreSQL to SQLite.
+- **Safe Non-Destructive Migrations**: Startup calls `migrations_manager.run_safe_migrations()` (and Alembic in `migrations/`), creating an integrity-verified SQLite backup under `data/backups/` before additive upgrades and tracking versions in `schema_migrations`. Existing user rows and password hashes are never overwritten or deleted.
 - **What is stored**:
-  - `users`: Full name, normalized email, PBKDF2 password hash, and salt.
-  - `devices`: Hostname, OS, hardware metadata, OS user, and last seen timestamp (deduplicated per user + hostname + OS).
-  - `system_metrics`: Historical CPU %, RAM %, max disk %, per-partition JSON details, network bytes/speeds, uptime, and overall status.
-  - `service_status`: Snapshots of checked service statuses.
-  - `alert_history` & `alert_states`: State-change alert log and last severity per target (preventing duplicate alerts on every refresh).
-  - `monitoring_config`: Per-user thresholds, refresh settings, retention policy, and service list.
-- **How historical metrics are retrieved**: Queries filter by the logged-in `user_id`, `device_id`, and selected timeframe (`1h`, `6h`, `24h`, `7d`, or all), converting stored UTC timestamps into local time for charts and tables.
-- **Persistence across restarts**: Every change is committed inside SQLite transactions, so all accounts, settings, charts, and alerts remain intact after closing the browser, logging out, restarting Streamlit, or rebooting the computer.
+  - `users` & `user_sessions`: Full name, normalized email, PBKDF2 password hash, salt, and hashed API sessions.
+  - `devices` & `remote_agents`: Host metadata, unique SHA-256 machine fingerprints, hashed agent Bearer tokens, and online status.
+  - `system_metrics`, `service_status`, `remote_snapshots`: Historical CPU %, RAM %, disk partitions, network bytes/speeds, uptime, health score, and latest remote device snapshot.
+  - `alert_history` & `alert_states`: State-change alert log and last severity per target.
+  - `monitoring_config`: Per-user thresholds, refresh settings, retention policy, and monitored services.
+- **Full Persistence & Recovery Guide**: See [docs/DATABASE_PERSISTENCE.md](docs/DATABASE_PERSISTENCE.md).
 
 ---
 
@@ -476,6 +475,7 @@ Building and reviewing this project demonstrates practical hands-on skills in:
 - [System Architecture & Diagrams](docs/ARCHITECTURE.md)
 - [AWS EC2 Deployment Guide](docs/AWS_DEPLOYMENT.md)
 - [Backend Deployment Guide (Render + FastAPI)](docs/BACKEND_DEPLOYMENT.md)
+- [Database Persistence & Safe Migration Guide](docs/DATABASE_PERSISTENCE.md)
 - [Interview Preparation (English + Malayalam)](docs/INTERVIEW_PREPARATION.md)
 
 ---
