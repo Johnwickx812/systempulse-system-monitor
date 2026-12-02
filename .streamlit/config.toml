@@ -1,0 +1,16 @@
+[client]
+# Hide Streamlit's automatic multipage sidebar list so app.py controls navigation and auth
+showSidebarNavigation = false
+
+[server]
+# Safe default: bind only to localhost so the dashboard and SQLite data are not exposed publicly
+address = "127.0.0.1"
+port = 8501
+headless = true
+
+[theme]
+base = "dark"
+primaryColor = "#38BDF8"
+backgroundColor = "#0F172A"
+secondaryBackgroundColor = "#1E293B"
+textColor = "#F8FAFC"
