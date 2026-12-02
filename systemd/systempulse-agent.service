@@ -1,0 +1,19 @@
+# SystemPulse Linux Agent systemd user service template
+# Installed automatically to ~/.config/systemd/user/systempulse-agent.service
+# Runs under the local user account (non-root) with minimum privileges.
+
+[Unit]
+Description=SystemPulse Local Linux Monitoring Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/systempulse-agent
+ExecStart=%h/.local/share/systempulse-agent/.venv/bin/python %h/.local/share/systempulse-agent/agent/remote_agent.py --interval 15
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

@@ -210,11 +210,12 @@ def test_live_end_to_end_agent_to_fastapi_to_streamlit(tmp_path: Path, monkeypat
             at.run()
             assert not at.exception, f"Exception on Remote Mode page {page_name}: {at.exception}"
 
-        # Also verify switching target to Cloud Host works cleanly
-        at.session_state["selected_target"] = "host"
+        # Also verify onboarding screen renders cleanly when no remote device is registered
+        bc.revoke_agent(access_token, agent_id)
         at.session_state["active_page"] = "Dashboard"
         at.run()
         assert not at.exception
+        assert any("one-time linux agent" in s.value.lower() for s in at.subheader)
     finally:
         proc.terminate()
         try:

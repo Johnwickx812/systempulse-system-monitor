@@ -53,6 +53,7 @@ from database import (  # noqa: E402
     list_remote_agents,
     revoke_remote_agent,
     revoke_user_session,
+    rotate_remote_agent_token,
     touch_remote_agent_heartbeat,
     update_monitoring_config,
 )
@@ -212,6 +213,7 @@ def create_app() -> FastAPI:
         agent_id, raw_token = create_remote_agent(
             current_user["id"],
             body.agent_name,
+            machine_fingerprint=body.machine_fingerprint,
             db_path=resolve_backend_db_path(),
         )
         return {
@@ -219,6 +221,20 @@ def create_app() -> FastAPI:
             "agent_name": body.agent_name.strip(),
             "token": raw_token,
         }
+
+    @application.post("/api/devices/{agent_id}/rotate")
+    def api_rotate_device_token(
+        agent_id: int,
+        current_user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        ok, new_token = rotate_remote_agent_token(
+            current_user["id"],
+            agent_id,
+            db_path=resolve_backend_db_path(),
+        )
+        if not ok or not new_token:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Active device not found.")
+        return {"agent_id": agent_id, "token": new_token}
 
     @application.post("/api/devices/heartbeat")
     def api_device_heartbeat(current_agent: dict[str, Any] = Depends(get_current_agent)) -> dict[str, Any]:
@@ -301,6 +317,7 @@ def create_app() -> FastAPI:
     def api_ingest(
         body: IngestPayload,
         authorization: str | None = Header(default=None),
+        _current_agent: dict[str, Any] = Depends(get_current_agent),
     ) -> dict[str, Any]:
         raw_token = _extract_bearer_token(authorization)
         status_code, result = process_ingest_payload(

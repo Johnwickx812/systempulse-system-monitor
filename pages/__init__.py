@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
+import shlex
 from typing import Any
 
 import pandas as pd
@@ -10,6 +12,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from config import (
+    BASE_DIR,
     STATUS_CRITICAL,
     STATUS_NORMAL,
     STATUS_UNAVAILABLE,
@@ -24,18 +27,34 @@ STATUS_COLORS: dict[str, tuple[str, str]] = {
     STATUS_NORMAL: ("#10B981", "rgba(16, 185, 129, 0.14)"),
     "Running": ("#10B981", "rgba(16, 185, 129, 0.14)"),
     "Online": ("#10B981", "rgba(16, 185, 129, 0.14)"),
+    "Connected": ("#10B981", "rgba(16, 185, 129, 0.14)"),
     STATUS_WARNING: ("#F59E0B", "rgba(245, 158, 11, 0.16)"),
     "Stopped": ("#F59E0B", "rgba(245, 158, 11, 0.16)"),
     "Offline": ("#F59E0B", "rgba(245, 158, 11, 0.16)"),
+    "Disconnected": ("#F59E0B", "rgba(245, 158, 11, 0.16)"),
     STATUS_CRITICAL: ("#EF4444", "rgba(239, 68, 68, 0.16)"),
     STATUS_UNAVAILABLE: ("#94A3B8", "rgba(148, 163, 184, 0.14)"),
     "Unavailable": ("#94A3B8", "rgba(148, 163, 184, 0.14)"),
     "Not Installed": ("#94A3B8", "rgba(148, 163, 184, 0.14)"),
     "Never Connected": ("#94A3B8", "rgba(148, 163, 184, 0.14)"),
+    "Setup Required": ("#94A3B8", "rgba(148, 163, 184, 0.14)"),
     TARGET_LOCAL: ("#38BDF8", "rgba(56, 189, 248, 0.15)"),
     TARGET_CLOUD: ("#A78BFA", "rgba(167, 139, 250, 0.16)"),
     TARGET_REMOTE: ("#2DD4BF", "rgba(45, 212, 191, 0.16)"),
 }
+
+
+def format_connection_status(raw_status: str | None) -> str:
+    """Map backend connection states to user-friendly dashboard labels."""
+    mapping = {
+        "Online": "Connected",
+        "Connected": "Connected",
+        "Offline": "Disconnected",
+        "Disconnected": "Disconnected",
+        "Never Connected": "Setup Required",
+        "Setup Required": "Setup Required",
+    }
+    return mapping.get(str(raw_status or ""), "Setup Required")
 
 
 def render_status_badge(status: str) -> str:
@@ -278,4 +297,84 @@ def fetch_context_alerts(
         device_id=context["device_id"],
         severity=severity,
         limit=limit,
+    )
+
+
+def build_personalized_installer_script(backend_url: str, user_email: str) -> bytes:
+    """Build a standalone Linux installer script pre-configured with backend URL and user email.
+
+    Never embeds raw device tokens or user passwords.
+    """
+    installer_path = Path(BASE_DIR) / "scripts" / "install_linux_agent.sh"
+    body = installer_path.read_text(encoding="utf-8")
+    lines = body.splitlines()
+    if lines and lines[0].startswith("#!"):
+        lines = lines[1:]
+
+    header = [
+        "#!/usr/bin/env bash",
+        "# Pre-configured SystemPulse Linux Agent Installer (no raw secrets embedded)",
+        f"export SYSTEMPULSE_BACKEND_URL={shlex.quote(backend_url)}",
+        f"export SYSTEMPULSE_USER_EMAIL={shlex.quote(user_email)}",
+        "",
+    ]
+    return ("\n".join(header + lines) + "\n").encode("utf-8")
+
+
+def load_uninstaller_script() -> bytes:
+    """Read the Linux agent uninstaller script for direct download."""
+    uninstaller_path = Path(BASE_DIR) / "scripts" / "uninstall_linux_agent.sh"
+    return uninstaller_path.read_bytes()
+
+
+def render_linux_enrollment_card(
+    backend_url: str | None,
+    user_email: str,
+    key_prefix: str = "enroll",
+) -> None:
+    """Render consent-based automatic Linux agent enrollment without manual token copying."""
+    effective_url = backend_url or "https://systempulse-system-monitor.onrender.com"
+
+    st.markdown("#### Automatic Linux Device Setup (One-Time)")
+    st.caption(
+        "A cloud-hosted dashboard cannot silently install software or read your Linux hardware "
+        "through the browser. Once you install the lightweight background agent once, your "
+        "machine registers automatically, starts at boot via `systemd`, and connects whenever you log in."
+    )
+
+    consented = st.checkbox(
+        "I consent to install the SystemPulse monitoring agent on my Linux computer "
+        "(runs as a non-root user service and collects only system health metrics).",
+        key=f"{key_prefix}_consent",
+    )
+
+    if not consented:
+        st.info("Check the consent box above to download or run the one-time installer.")
+        return
+
+    c_dl, c_un = st.columns(2)
+    with c_dl:
+        st.download_button(
+            "Download One-Click Linux Installer (.sh)",
+            data=build_personalized_installer_script(effective_url, user_email),
+            file_name="install_systempulse_linux_agent.sh",
+            mime="text/x-shellscript",
+            type="primary",
+            key=f"{key_prefix}_download_install",
+        )
+    with c_un:
+        st.download_button(
+            "Download Linux Uninstaller (.sh)",
+            data=load_uninstaller_script(),
+            file_name="uninstall_systempulse_linux_agent.sh",
+            mime="text/x-shellscript",
+            key=f"{key_prefix}_download_uninstall",
+        )
+
+    st.markdown("**Run once on your Linux computer:**")
+    st.code("bash ~/Downloads/install_systempulse_linux_agent.sh", language="bash")
+    st.caption(
+        "The installer already includes the backend connection and your account email—just enter "
+        "your SystemPulse password once when prompted. No manual token copying or backend URL "
+        "configuration is required."
     )

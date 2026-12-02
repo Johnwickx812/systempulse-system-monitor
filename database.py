@@ -211,6 +211,7 @@ def init_db(db_path: Path | str | None = None) -> None:
         user_id INTEGER NOT NULL,
         device_id INTEGER,
         agent_name TEXT NOT NULL,
+        machine_fingerprint TEXT,
         token_hash TEXT NOT NULL UNIQUE,
         token_prefix TEXT NOT NULL,
         last_seen_at TEXT,
@@ -237,6 +238,9 @@ def init_db(db_path: Path | str | None = None) -> None:
     """
     with get_connection(db_path) as conn:
         conn.executescript(schema_sql)
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(remote_agents)").fetchall()}
+        if "machine_fingerprint" not in cols:
+            conn.execute("ALTER TABLE remote_agents ADD COLUMN machine_fingerprint TEXT")
 
 
 # ---------------------------------------------------------------------------
@@ -835,33 +839,81 @@ def _hash_agent_token(raw_token: str) -> str:
 def create_remote_agent(
     user_id: int,
     agent_name: str,
+    machine_fingerprint: str | None = None,
     db_path: Path | str | None = None,
 ) -> tuple[int, str]:
-    """Create a remote agent token for the user; returns (agent_id, raw_token_once).
+    """Create or re-register a remote agent token; returns (agent_id, raw_token_once).
 
+    If `machine_fingerprint` matches an existing active agent for this user, its
+    credential is automatically rotated instead of creating duplicate device rows.
     Only the SHA-256 hash and a short prefix are stored in SQLite.
     """
     clean_name = agent_name.strip()
     if not clean_name:
         raise ValueError("Agent name is required.")
 
+    clean_fp = machine_fingerprint.strip() if machine_fingerprint else None
     raw_token = secrets.token_urlsafe(32)
     token_hash = _hash_agent_token(raw_token)
     token_prefix = raw_token[:8]
     now = utc_now_iso()
 
     with get_connection(db_path) as conn:
+        if clean_fp:
+            existing = conn.execute(
+                """
+                SELECT id FROM remote_agents
+                WHERE user_id = ? AND machine_fingerprint = ? AND is_revoked = 0
+                """,
+                (user_id, clean_fp),
+            ).fetchone()
+            if existing:
+                agent_id = int(existing["id"])
+                conn.execute(
+                    """
+                    UPDATE remote_agents
+                    SET agent_name = ?, token_hash = ?, token_prefix = ?
+                    WHERE id = ? AND user_id = ?
+                    """,
+                    (clean_name, token_hash, token_prefix, agent_id, user_id),
+                )
+                return agent_id, raw_token
+
         cursor = conn.execute(
             """
             INSERT INTO remote_agents (
-                user_id, device_id, agent_name, token_hash, token_prefix,
-                last_seen_at, created_at, is_revoked
+                user_id, device_id, agent_name, machine_fingerprint,
+                token_hash, token_prefix, last_seen_at, created_at, is_revoked
             )
-            VALUES (?, NULL, ?, ?, ?, NULL, ?, 0)
+            VALUES (?, NULL, ?, ?, ?, ?, NULL, ?, 0)
             """,
-            (user_id, clean_name, token_hash, token_prefix, now),
+            (user_id, clean_name, clean_fp, token_hash, token_prefix, now),
         )
         return int(cursor.lastrowid), raw_token
+
+
+def rotate_remote_agent_token(
+    user_id: int,
+    agent_id: int,
+    db_path: Path | str | None = None,
+) -> tuple[bool, str | None]:
+    """Rotate a remote agent's credential hash, immediately invalidating the old token."""
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = _hash_agent_token(raw_token)
+    token_prefix = raw_token[:8]
+
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            """
+            UPDATE remote_agents
+            SET token_hash = ?, token_prefix = ?
+            WHERE id = ? AND user_id = ? AND is_revoked = 0
+            """,
+            (token_hash, token_prefix, agent_id, user_id),
+        )
+        if cur.rowcount <= 0:
+            return False, None
+        return True, raw_token
 
 
 def compute_agent_connection_status(
@@ -888,8 +940,8 @@ def list_remote_agents(
 ) -> list[dict[str, Any]]:
     """List remote agents belonging to a user with live connection status."""
     query = """
-        SELECT ra.id, ra.user_id, ra.device_id, ra.agent_name, ra.token_prefix,
-               ra.last_seen_at, ra.created_at, ra.is_revoked,
+        SELECT ra.id, ra.user_id, ra.device_id, ra.agent_name, ra.machine_fingerprint,
+               ra.token_prefix, ra.last_seen_at, ra.created_at, ra.is_revoked,
                d.hostname, d.os_name, d.os_version
         FROM remote_agents ra
         LEFT JOIN devices d ON d.id = ra.device_id

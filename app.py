@@ -1,11 +1,13 @@
-"""SystemPulse — Cross-Platform Dual-Mode System Health Monitoring Dashboard.
+"""SystemPulse — Cross-Platform Automatic Linux & Remote System Health Dashboard.
 
-Supports:
-  - Mode 1 (Local Monitoring): Direct monitoring on Ubuntu/Windows with local SQLite.
-  - Mode 2 (Remote Monitoring): Connects via HTTPS to the SystemPulse FastAPI Backend
-    to manage and view registered Ubuntu/Windows remote agents (including from Streamlit Cloud).
-  - Mode 3 (Cloud Host Monitoring): When running on Streamlit Cloud with no remote device
-    connected/selected, clearly labels and monitors the Cloud Host itself.
+Supports two primary execution scenarios:
+  - Scenario A (Local Execution): Runs directly on the user's Linux or Windows
+    computer and monitors that machine locally with SQLite persistence.
+  - Scenario B (Hosted Cloud Dashboard + Automatic Linux Agent): Hosted on
+    Streamlit Community Cloud / remote server with `SYSTEMPULSE_BACKEND_URL`.
+    Automatically discovers the authenticated user's registered Linux machine,
+    retrieves its metrics from the FastAPI Backend, and never substitutes the
+    cloud server as the user's personal machine.
 """
 
 from __future__ import annotations
@@ -44,8 +46,10 @@ from monitor import collect_system_snapshot, collect_top_processes
 from pages import (
     alert_history,
     dashboard,
+    format_connection_status,
     inject_custom_css,
     processes,
+    render_linux_enrollment_card,
     render_status_badge,
     resource_monitoring,
     services as services_page,
@@ -91,7 +95,6 @@ def _clear_session_auth() -> None:
         "active_page",
         "retention_checked_for_user",
         "selected_target",
-        "newly_created_agent_token",
     ):
         st.session_state.pop(key, None)
 
@@ -104,12 +107,12 @@ def _render_auth_screen(backend_client: BackendClient | None) -> None:
         st.caption(APP_SUBTITLE)
         if backend_client is not None:
             st.info(
-                "Connected to Remote Backend API. Sign in or create an account to manage "
-                "registered remote devices and view monitoring telemetry."
+                "Sign in or register to view your registered Linux machine's health, "
+                "resource history, processes, services, and alerts."
             )
         else:
             st.info(
-                "Sign in or create an account to monitor the host system, view historical "
+                "Sign in or create an account to monitor this computer, view historical "
                 "performance charts, inspect service health, and export CSV reports."
             )
 
@@ -176,69 +179,49 @@ def _render_auth_screen(backend_client: BackendClient | None) -> None:
         )
 
 
-def _collect_and_persist_context(
+def _render_agent_onboarding_screen(
+    backend_url: str | None,
+    user_email: str,
+    registered_agents: list[dict[str, Any]],
+) -> None:
+    """Explain one-time Linux agent setup when hosted in cloud mode with no connected device."""
+    st.subheader("One-Time Linux Agent Setup Required")
+    st.markdown(render_status_badge("Setup Required"), unsafe_allow_html=True)
+    st.warning(
+        "No connected Linux machine was found for your account yet. "
+        "Because this dashboard runs in the cloud, your web browser cannot directly read "
+        "your Linux computer's CPU, RAM, filesystem, processes, or systemd services."
+    )
+
+    render_linux_enrollment_card(backend_url, user_email, key_prefix="onboarding")
+
+    if registered_agents:
+        st.info(
+            "Registered device(s) found for your account: "
+            + ", ".join(
+                f"**{ag['agent_name']}** ({format_connection_status(ag.get('connection_status'))})"
+                for ag in registered_agents
+            )
+        )
+
+    if st.button("Check for Connected Linux Device", type="primary"):
+        st.rerun()
+
+
+def _collect_local_host_context(
     user: dict[str, Any],
     active_page: str,
     config: dict[str, Any],
-    backend_client: BackendClient | None = None,
-    backend_token: str | None = None,
-    selected_target: str = "host",
     force_db_write: bool = False,
 ) -> dict[str, Any]:
-    """Collect host data or load a connected remote device snapshot."""
-    if selected_target.startswith("agent:"):
-        try:
-            agent_id = int(selected_target.split(":", 1)[1])
-        except ValueError:
-            agent_id = -1
-
-        remote_data = None
-        if agent_id > 0:
-            if backend_client and backend_token:
-                remote_data = backend_client.get_agent_snapshot(backend_token, agent_id)
-            else:
-                remote_data = get_remote_agent_snapshot(user["id"], agent_id)
-
-        if remote_data is not None:
-            return {
-                "user": user,
-                "device_id": remote_data["device_id"],
-                "device_info": remote_data["device_info"],
-                "config": config,
-                "snapshot": remote_data["snapshot"],
-                "services": remote_data["services"],
-                "health": remote_data["health"],
-                "processes": remote_data["processes"],
-                "target_type": TARGET_REMOTE,
-                "is_remote": True,
-                "remote_agent_name": remote_data["agent_name"],
-                "remote_connection_status": remote_data["connection_status"],
-                "remote_last_seen_at": remote_data["last_seen_at"],
-                "backend_client": backend_client,
-                "backend_token": backend_token,
-            }
-
+    """Collect telemetry directly from the local computer (Scenario A: Local Mode)."""
     dev_info = collect_device_info()
-    # In Remote Backend Mode while viewing Cloud Host, keep host samples in local SQLite (ephemeral)
-    local_user_id = user["id"] if not backend_client else 1
-    if backend_client:
-        # Ensure local ephemeral SQLite has a placeholder host owner only if needed for local charts
-        from database import get_user_by_id, create_user
-
-        if get_user_by_id(user["id"]) is None:
-            try:
-                create_user(user["full_name"], user["email"], "backend-managed", "00" * 16)
-            except DatabaseError:
-                pass
-        existing_local = get_user_by_id(user["id"])
-        local_user_id = existing_local["id"] if existing_local else 1
-
-    device_id = upsert_device(local_user_id, dev_info)
+    device_id = upsert_device(user["id"], dev_info)
     st.session_state["device_id"] = device_id
 
-    if st.session_state.get("retention_checked_for_user") != local_user_id:
-        cleanup_old_records(local_user_id, int(config["retention_days"]))
-        st.session_state["retention_checked_for_user"] = local_user_id
+    if st.session_state.get("retention_checked_for_user") != user["id"]:
+        cleanup_old_records(user["id"], int(config["retention_days"]))
+        st.session_state["retention_checked_for_user"] = user["id"]
 
     prev_net = st.session_state.get("prev_net_reading")
     snapshot = collect_system_snapshot(thresholds=config, previous_net_reading=prev_net)
@@ -248,13 +231,13 @@ def _collect_and_persist_context(
     health = compute_overall_health(snapshot, svc_results)
 
     interval_sec = int(config["refresh_interval_sec"])
-    last_saved = get_latest_metric_timestamp(local_user_id, device_id)
+    last_saved = get_latest_metric_timestamp(user["id"], device_id)
     now_utc = datetime.now(timezone.utc)
     should_save = force_db_write or last_saved is None or (now_utc - last_saved).total_seconds() >= interval_sec
 
     if should_save:
         insert_system_metric(
-            local_user_id,
+            user["id"],
             device_id,
             {
                 "recorded_at": snapshot["recorded_at"],
@@ -273,13 +256,13 @@ def _collect_and_persist_context(
             },
         )
         insert_service_statuses(
-            local_user_id,
+            user["id"],
             device_id,
             svc_results,
             recorded_at=snapshot["recorded_at"],
         )
         evaluate_and_record_alerts(
-            user_id=local_user_id,
+            user_id=user["id"],
             device_id=device_id,
             snapshot=snapshot,
             services=svc_results,
@@ -295,7 +278,7 @@ def _collect_and_persist_context(
     target_type = env_info.get("target_type", TARGET_LOCAL)
 
     return {
-        "user": {"id": local_user_id, **{k: v for k, v in user.items() if k != "id"}},
+        "user": user,
         "device_id": device_id,
         "device_info": dev_info,
         "config": config,
@@ -305,9 +288,57 @@ def _collect_and_persist_context(
         "processes": proc_data,
         "target_type": target_type,
         "is_remote": False,
+        "backend_client": None,
+        "backend_token": None,
+    }
+
+
+def _load_remote_agent_context(
+    user: dict[str, Any],
+    config: dict[str, Any],
+    agent_id: int,
+    backend_client: BackendClient | None,
+    backend_token: str | None,
+) -> dict[str, Any] | None:
+    """Load the latest snapshot and metadata for a connected remote device."""
+    if backend_client and backend_token:
+        remote_data = backend_client.get_agent_snapshot(backend_token, agent_id)
+    else:
+        remote_data = get_remote_agent_snapshot(user["id"], agent_id)
+
+    if remote_data is None:
+        return None
+
+    return {
+        "user": user,
+        "device_id": remote_data["device_id"],
+        "device_info": remote_data["device_info"],
+        "config": config,
+        "snapshot": remote_data["snapshot"],
+        "services": remote_data["services"],
+        "health": remote_data["health"],
+        "processes": remote_data["processes"],
+        "target_type": TARGET_REMOTE,
+        "is_remote": True,
+        "remote_agent_name": remote_data["agent_name"],
+        "remote_connection_status": remote_data["connection_status"],
+        "remote_last_seen_at": remote_data["last_seen_at"],
         "backend_client": backend_client,
         "backend_token": backend_token,
     }
+
+
+def _prioritize_connected_agents(agents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return agents that have reported telemetry, prioritizing Online then newest."""
+    reported = [ag for ag in agents if ag.get("last_seen_at")]
+    reported.sort(
+        key=lambda ag: (
+            1 if ag.get("connection_status") == "Online" else 0,
+            str(ag.get("last_seen_at") or ""),
+        ),
+        reverse=True,
+    )
+    return reported
 
 
 def _render_authenticated_app(
@@ -315,7 +346,7 @@ def _render_authenticated_app(
     backend_client: BackendClient | None,
     backend_token: str | None,
 ) -> None:
-    """Render sidebar navigation and the selected authenticated page."""
+    """Render sidebar navigation and the appropriate monitoring scenario."""
     try:
         if backend_client and backend_token:
             config = backend_client.get_config(backend_token)
@@ -333,28 +364,44 @@ def _render_authenticated_app(
 
     host_env = detect_execution_environment()
     host_target_type = host_env.get("target_type", TARGET_LOCAL)
-    connected_agents = [ag for ag in all_agents if ag.get("last_seen_at")]
+    is_cloud_or_backend_mode = (backend_client is not None) or (host_target_type == TARGET_CLOUD)
 
-    target_options: list[tuple[str, str]] = [("host", f"This Host ({host_target_type})")]
+    connected_agents = _prioritize_connected_agents(all_agents)
+
+    target_options: list[tuple[str, str]] = []
     for ag in connected_agents:
         host_label = ag.get("hostname") or ag["agent_name"]
-        target_options.append((f"agent:{ag['id']}", f"Remote: {host_label} ({ag['connection_status']})"))
+        ui_conn = format_connection_status(ag.get("connection_status"))
+        target_options.append((f"agent:{ag['id']}", f"{host_label} ({ui_conn})"))
+
+    # Only offer direct local host monitoring when actually running locally (Scenario A)
+    if not is_cloud_or_backend_mode:
+        target_options.append(("host", f"This Computer ({TARGET_LOCAL})"))
 
     option_keys = [opt[0] for opt in target_options]
     option_labels = {opt[0]: opt[1] for opt in target_options}
 
-    if "selected_target" not in st.session_state:
-        if host_target_type == TARGET_CLOUD and connected_agents:
-            st.session_state["selected_target"] = f"agent:{connected_agents[0]['id']}"
-        else:
-            st.session_state["selected_target"] = "host"
+    if not option_keys:
+        selected_target = "unconfigured"
+    else:
+        default_key = option_keys[0] if is_cloud_or_backend_mode else "host"
+        current_target = st.session_state.get("selected_target", default_key)
+        if current_target not in option_keys:
+            current_target = default_key
+        st.session_state["selected_target"] = current_target
+        selected_target = current_target
 
-    current_target = st.session_state["selected_target"]
-    if current_target not in option_keys:
-        current_target = "host"
-        st.session_state["selected_target"] = "host"
-
-    active_badge = TARGET_REMOTE if current_target.startswith("agent:") else host_target_type
+    if selected_target.startswith("agent:"):
+        active_badge = TARGET_REMOTE
+        selected_agent_id = int(selected_target.split(":", 1)[1])
+        selected_agent_row = next((a for a in connected_agents if a["id"] == selected_agent_id), None)
+        conn_badge = format_connection_status(selected_agent_row.get("connection_status") if selected_agent_row else None)
+    elif selected_target == "unconfigured":
+        active_badge = "Setup Required"
+        conn_badge = None
+    else:
+        active_badge = TARGET_LOCAL
+        conn_badge = None
 
     with st.sidebar:
         st.markdown(f"## {APP_NAME}")
@@ -363,22 +410,22 @@ def _render_authenticated_app(
             f"Monitoring Target: {render_status_badge(active_badge)}",
             unsafe_allow_html=True,
         )
+        if conn_badge:
+            st.markdown(
+                f"Device Status: {render_status_badge(conn_badge)}",
+                unsafe_allow_html=True,
+            )
 
         if len(target_options) > 1:
             selected_target = st.selectbox(
-                "Switch Target",
+                "Registered Device",
                 options=option_keys,
-                index=option_keys.index(current_target),
+                index=option_keys.index(selected_target),
                 format_func=lambda k: option_labels[k],
             )
             st.session_state["selected_target"] = selected_target
-        else:
-            selected_target = "host"
-
-        if host_target_type == TARGET_CLOUD and not selected_target.startswith("agent:"):
-            st.caption(f"Host type: **{host_env['environment_label']}**")
-            if all_agents and not connected_agents:
-                st.caption("Remote device registered — waiting for agent heartbeat.")
+        elif selected_target.startswith("agent:"):
+            st.caption(f"Device: **{option_labels[selected_target]}**")
 
         st.divider()
 
@@ -397,7 +444,10 @@ def _render_authenticated_app(
         st.divider()
         refresh_clicked = st.button("Refresh Now", type="primary", use_container_width=True)
 
-        auto_enabled = bool(config.get("auto_refresh", False))
+        # In Remote Backend Mode, refresh live monitoring views automatically by default
+        auto_enabled = bool(config.get("auto_refresh", False)) or (
+            is_cloud_or_backend_mode and selected_target.startswith("agent:")
+        )
         interval = int(config["refresh_interval_sec"])
         if auto_enabled and selected_page in LIVE_AUTO_REFRESH_PAGES:
             st.caption(f"Auto-refresh: **ON** (every {interval}s)")
@@ -419,33 +469,58 @@ def _render_authenticated_app(
 
     renderer = PAGE_RENDERERS[selected_page]
 
+    def _render_unconfigured_or_settings() -> None:
+        if selected_page == "Settings":
+            settings.render(
+                {
+                    "user": user,
+                    "device_id": None,
+                    "device_info": {"hostname": "unregistered"},
+                    "config": config,
+                    "backend_client": backend_client,
+                    "backend_token": backend_token,
+                }
+            )
+        else:
+            _render_agent_onboarding_screen(get_backend_url(), user["email"], all_agents)
+
+    # Scenario B with no connected Linux machine yet: show one-time setup instead of Cloud Host metrics
+    if selected_target == "unconfigured":
+        _render_unconfigured_or_settings()
+        return
+
+    def _run_selected_page(force_write: bool) -> None:
+        if selected_target.startswith("agent:"):
+            agent_id = int(selected_target.split(":", 1)[1])
+            ctx = _load_remote_agent_context(
+                user=user,
+                config=config,
+                agent_id=agent_id,
+                backend_client=backend_client,
+                backend_token=backend_token,
+            )
+            if ctx is None:
+                _render_unconfigured_or_settings()
+                return
+            renderer(ctx)
+        else:
+            ctx = _collect_local_host_context(
+                user=user,
+                active_page=selected_page,
+                config=config,
+                force_db_write=force_write,
+            )
+            renderer(ctx)
+
     if auto_enabled and selected_page in LIVE_AUTO_REFRESH_PAGES and not refresh_clicked:
 
         @st.fragment(run_every=interval)
         def _live_fragment() -> None:
-            ctx = _collect_and_persist_context(
-                user,
-                selected_page,
-                config=config,
-                backend_client=backend_client,
-                backend_token=backend_token,
-                selected_target=selected_target,
-                force_db_write=False,
-            )
-            renderer(ctx)
+            _run_selected_page(force_write=False)
 
         _live_fragment()
     else:
-        ctx = _collect_and_persist_context(
-            user,
-            selected_page,
-            config=config,
-            backend_client=backend_client,
-            backend_token=backend_token,
-            selected_target=selected_target,
-            force_db_write=refresh_clicked,
-        )
-        renderer(ctx)
+        _run_selected_page(force_write=refresh_clicked)
 
 
 def main() -> None:

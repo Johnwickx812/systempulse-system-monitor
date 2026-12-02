@@ -1,15 +1,22 @@
-"""Lightweight local monitoring agent for Ubuntu and Windows hosts.
+"""Lightweight local monitoring agent for Ubuntu, Linux, and Windows hosts.
 
-Collects real metrics locally using SystemPulse's device_info, monitor, and
-services modules and sends them over an outbound HTTPS connection to a
-SystemPulse ingestion server using a per-device Bearer token.
+Supports:
+  - One-time automatic device registration (`--register`) storing scoped device
+    credentials locally with `0600` permissions (never requiring manual token copy-paste).
+  - Automatic credential rotation (`--rotate`).
+  - Automatic startup and continuous background reporting (`systemd --user`) using
+    saved credentials, outbound HTTPS, and automatic reconnect on transient failures.
 """
 
 from __future__ import annotations
 
 import argparse
+import getpass
+import hashlib
 import json
 import os
+import platform
+import socket
 import sys
 import time
 import urllib.error
@@ -23,11 +30,69 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from backend_client import BackendAPIError, BackendClient  # noqa: E402
 from config import DEFAULT_THRESHOLDS  # noqa: E402
 from database import default_services_for_os  # noqa: E402
 from device_info import collect_device_info  # noqa: E402
 from monitor import collect_system_snapshot, collect_top_processes  # noqa: E402
 from services import check_services  # noqa: E402
+
+DEFAULT_BACKEND_URL = "https://systempulse-system-monitor.onrender.com"
+
+
+def get_default_config_path() -> Path:
+    """Return the path to the agent's local credential file."""
+    override = os.environ.get("SYSTEMPULSE_AGENT_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".config" / "systempulse" / "agent_credentials.json"
+
+
+def compute_machine_fingerprint() -> str:
+    """Generate a stable SHA-256 machine fingerprint without exposing raw hardware IDs."""
+    parts = [socket.gethostname(), platform.system(), platform.machine()]
+    machine_id_file = Path("/etc/machine-id")
+    if machine_id_file.is_file():
+        try:
+            parts.append(machine_id_file.read_text(encoding="utf-8", errors="replace").strip())
+        except OSError:
+            pass
+    raw = "|".join(parts)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def save_agent_credentials(config_path: Path, data: dict[str, Any]) -> None:
+    """Persist agent credentials locally with strict user-only permissions (0700 dir, 0600 file)."""
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(config_path.parent, 0o700)
+    except OSError:
+        pass
+
+    tmp_path = config_path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
+    tmp_path.replace(config_path)
+    try:
+        os.chmod(config_path, 0o600)
+    except OSError:
+        pass
+
+
+def load_agent_credentials(config_path: Path) -> dict[str, Any] | None:
+    """Load saved agent credentials if present and valid."""
+    if not config_path.is_file():
+        return None
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("server_url") and data.get("device_token"):
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def validate_ingest_url(url: str) -> str:
@@ -43,6 +108,73 @@ def validate_ingest_url(url: str) -> str:
             "Use https://."
         )
     return url.rstrip("/")
+
+
+def register_agent_automatically(
+    server_url: str,
+    email: str,
+    password: str,
+    agent_name: str | None = None,
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Authenticate once as the user, register this machine, log out user session, and save device token."""
+    clean_url = validate_ingest_url(server_url)
+    target_path = config_path or get_default_config_path()
+    hostname = socket.gethostname() or "Linux-Host"
+    final_name = (agent_name or f"{hostname} ({platform.system()})").strip()
+    fingerprint = compute_machine_fingerprint()
+
+    client = BackendClient(clean_url, timeout=30)
+    ok, msg, access_token, user = client.login(email.strip(), password)
+    if not ok or not access_token or user is None:
+        raise RuntimeError(f"Authentication failed: {msg}")
+
+    try:
+        agent_id, device_token = client.create_agent(
+            access_token,
+            agent_name=final_name,
+            machine_fingerprint=fingerprint,
+        )
+    finally:
+        # Immediately revoke the short-lived user session so only the scoped device token stays on disk
+        client.logout(access_token)
+
+    creds = {
+        "server_url": clean_url,
+        "agent_id": agent_id,
+        "agent_name": final_name,
+        "device_token": device_token,
+        "machine_fingerprint": fingerprint,
+        "owner_email": user.get("email"),
+    }
+    save_agent_credentials(target_path, creds)
+    return creds
+
+
+def rotate_saved_agent_credential(
+    email: str,
+    password: str,
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Authenticate as user, rotate the saved device credential on the backend, and save locally."""
+    target_path = config_path or get_default_config_path()
+    existing = load_agent_credentials(target_path)
+    if not existing or not existing.get("agent_id"):
+        raise RuntimeError("No registered agent credentials found locally. Run --register first.")
+
+    client = BackendClient(existing["server_url"], timeout=30)
+    ok, msg, access_token, _ = client.login(email.strip(), password)
+    if not ok or not access_token:
+        raise RuntimeError(f"Authentication failed: {msg}")
+
+    try:
+        new_token = client.rotate_agent(access_token, int(existing["agent_id"]))
+    finally:
+        client.logout(access_token)
+
+    existing["device_token"] = new_token
+    save_agent_credentials(target_path, existing)
+    return existing
 
 
 def build_agent_payload(
@@ -69,7 +201,7 @@ def build_agent_payload(
     return payload, next_marker
 
 
-def send_heartbeat(server_url: str, token: str, timeout: int = 10) -> dict[str, Any]:
+def send_heartbeat(server_url: str, token: str, timeout: int = 15) -> dict[str, Any]:
     """Send a lightweight heartbeat to update the device's Online status."""
     base_url = validate_ingest_url(server_url)
     endpoint = f"{base_url}/api/devices/heartbeat"
@@ -80,7 +212,7 @@ def send_heartbeat(server_url: str, token: str, timeout: int = 10) -> dict[str, 
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {token.strip()}",
-            "User-Agent": "SystemPulse-Agent/1.0",
+            "User-Agent": "SystemPulse-Agent/1.1",
         },
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -88,7 +220,7 @@ def send_heartbeat(server_url: str, token: str, timeout: int = 10) -> dict[str, 
         return json.loads(body)
 
 
-def send_payload(server_url: str, token: str, payload: dict[str, Any], timeout: int = 10) -> dict[str, Any]:
+def send_payload(server_url: str, token: str, payload: dict[str, Any], timeout: int = 15) -> dict[str, Any]:
     """Send telemetry JSON to the authenticated backend metrics endpoint."""
     base_url = validate_ingest_url(server_url)
     endpoint = f"{base_url}/api/metrics"
@@ -101,7 +233,7 @@ def send_payload(server_url: str, token: str, payload: dict[str, Any], timeout: 
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {token.strip()}",
-            "User-Agent": "SystemPulse-Agent/1.0",
+            "User-Agent": "SystemPulse-Agent/1.1",
         },
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -109,18 +241,37 @@ def send_payload(server_url: str, token: str, payload: dict[str, Any], timeout: 
         return json.loads(body)
 
 
+def _prompt_credentials() -> tuple[str, str]:
+    """Obtain SystemPulse account email and password from env vars or secure prompt."""
+    email = os.environ.get("SYSTEMPULSE_USER_EMAIL", "").strip()
+    password = os.environ.get("SYSTEMPULSE_USER_PASSWORD", "")
+    if not email:
+        email = input("SystemPulse Account Email: ").strip()
+    if not password:
+        password = getpass.getpass("SystemPulse Account Password: ")
+    return email, password
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SystemPulse Local Telemetry Agent")
     parser.add_argument(
         "--server",
-        required=True,
-        help="Ingestion server base URL (e.g. https://ingest.example.com or http://127.0.0.1:8765)",
+        default=os.environ.get("SYSTEMPULSE_BACKEND_URL", ""),
+        help=f"Backend API URL (default on --register: {DEFAULT_BACKEND_URL})",
     )
     parser.add_argument(
         "--token",
         default=os.environ.get("SYSTEMPULSE_AGENT_TOKEN", ""),
-        help="Device Bearer token (or set SYSTEMPULSE_AGENT_TOKEN env var)",
+        help="Optional explicit Device Bearer token (otherwise reads saved credentials)",
     )
+    parser.add_argument(
+        "--config",
+        default="",
+        help="Path to local credentials JSON (default: ~/.config/systempulse/agent_credentials.json)",
+    )
+    parser.add_argument("--register", action="store_true", help="Register this machine once and save credentials")
+    parser.add_argument("--rotate", action="store_true", help="Rotate the saved device credential on the backend")
+    parser.add_argument("--agent-name", default="", help="Optional friendly name when registering this machine")
     parser.add_argument("--interval", type=int, default=15, help="Reporting interval in seconds (min 5)")
     parser.add_argument(
         "--services",
@@ -130,12 +281,52 @@ def main() -> int:
     parser.add_argument("--once", action="store_true", help="Send one snapshot and exit")
     args = parser.parse_args()
 
-    if not args.token.strip():
-        print("Error: Provide --token or set SYSTEMPULSE_AGENT_TOKEN.", file=sys.stderr)
+    config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
+
+    if args.register:
+        target_url = args.server.strip() or DEFAULT_BACKEND_URL
+        email, password = _prompt_credentials()
+        try:
+            creds = register_agent_automatically(
+                server_url=target_url,
+                email=email,
+                password=password,
+                agent_name=args.agent_name or None,
+                config_path=config_path,
+            )
+            print(
+                f"Registered device '{creds['agent_name']}' (agent_id={creds['agent_id']}). "
+                f"Credentials saved securely to {config_path} (mode 0600)."
+            )
+            return 0
+        except (ValueError, RuntimeError, BackendAPIError) as exc:
+            print(f"Registration error: {exc}", file=sys.stderr)
+            return 1
+
+    if args.rotate:
+        email, password = _prompt_credentials()
+        try:
+            creds = rotate_saved_agent_credential(email=email, password=password, config_path=config_path)
+            print(f"Rotated credential for '{creds['agent_name']}' and updated {config_path}.")
+            return 0
+        except (ValueError, RuntimeError, BackendAPIError) as exc:
+            print(f"Rotation error: {exc}", file=sys.stderr)
+            return 1
+
+    saved = load_agent_credentials(config_path)
+    server_url = args.server.strip() or (saved["server_url"] if saved else "")
+    token = args.token.strip() or (saved["device_token"] if saved else "")
+
+    if not server_url or not token:
+        print(
+            "Error: No saved agent credentials found. Run `python3 agent/remote_agent.py --register` "
+            "or run `bash scripts/install_linux_agent.sh` once.",
+            file=sys.stderr,
+        )
         return 1
 
     try:
-        validate_ingest_url(args.server)
+        validate_ingest_url(server_url)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -144,16 +335,24 @@ def main() -> int:
     interval = max(5, int(args.interval))
     prev_net: dict[str, Any] | None = None
 
+    # Initial heartbeat (non-fatal if backend is briefly sleeping on Render free tier)
+    try:
+        send_heartbeat(server_url, token, timeout=20)
+    except (urllib.error.URLError, OSError, ValueError):
+        pass
+
     while True:
         try:
             payload, prev_net = build_agent_payload(svc_list, previous_net_reading=prev_net)
-            resp = send_payload(args.server, args.token, payload)
-            print(f"[{payload['snapshot']['recorded_at']}] Sent OK -> status={resp.get('overall_status')}")
+            resp = send_payload(server_url, token, payload, timeout=25)
+            print(f"[{payload['snapshot']['recorded_at']}] Sent OK -> status={resp.get('overall_status')}", flush=True)
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
-            print(f"HTTP error {exc.code}: {err_body}", file=sys.stderr)
+            print(f"HTTP error {exc.code}: {err_body}", file=sys.stderr, flush=True)
+            if exc.code == 401 and args.once:
+                return 1
         except (urllib.error.URLError, OSError, ValueError) as exc:
-            print(f"Connection error: {exc}", file=sys.stderr)
+            print(f"Connection error (will retry in {interval}s): {exc}", file=sys.stderr, flush=True)
 
         if args.once:
             break

@@ -121,9 +121,21 @@ class BackendClient:
         res = self._request("GET", "/api/devices", token=token)
         return list(res.get("devices", res.get("agents", [])))
 
-    def create_agent(self, token: str, agent_name: str) -> tuple[int, str]:
-        res = self._request("POST", "/api/devices/register", token=token, payload={"agent_name": agent_name})
+    def create_agent(
+        self,
+        token: str,
+        agent_name: str,
+        machine_fingerprint: str | None = None,
+    ) -> tuple[int, str]:
+        payload: dict[str, Any] = {"agent_name": agent_name}
+        if machine_fingerprint:
+            payload["machine_fingerprint"] = machine_fingerprint
+        res = self._request("POST", "/api/devices/register", token=token, payload=payload)
         return int(res["agent_id"]), str(res["token"])
+
+    def rotate_agent(self, token: str, agent_id: int) -> str:
+        res = self._request("POST", f"/api/devices/{int(agent_id)}/rotate", token=token)
+        return str(res["token"])
 
     def revoke_agent(self, token: str, agent_id: int) -> None:
         self._request("POST", f"/api/v1/agents/{agent_id}/revoke", token=token)

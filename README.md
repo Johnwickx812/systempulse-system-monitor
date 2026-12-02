@@ -59,7 +59,7 @@ SystemPulse brings supported system information into one clean browser dashboard
 
 - **User Registration & Login**: Account creation and authentication stored in SQLite using `hashlib.pbkdf2_hmac` (SHA-256) with unique random salts. Unauthenticated visitors cannot view monitoring pages or stored history.
 - **Automatic Host Device & Environment Detection**: Detects hostname, OS name and version, architecture, CPU model and core counts, physical RAM, boot time, uptime, OS username, admin/root privilege status, hardware manufacturer/model where accessible, and whether the host is a **Local Machine** or **Cloud Host**.
-- **Dual-Mode FastAPI Backend & Remote Agent**: Includes a FastAPI Backend (`backend/main.py`), authenticated dashboard client (`backend_client.py`), and lightweight outbound HTTPS agent (`agent/remote_agent.py`) so you can monitor your Ubuntu or Windows computers even when viewing the dashboard on Streamlit Community Cloud.
+- **Automatic Linux Agent & Zero-Copy-Paste Onboarding**: Provides a one-time Linux installer ([scripts/install_linux_agent.sh](scripts/install_linux_agent.sh)) that registers your Linux machine automatically, stores `0600` credentials locally, and runs a non-root `systemd` user service ([systemd/systempulse-agent.service](systemd/systempulse-agent.service)). On every Streamlit Cloud login, your registered Linux device is discovered and displayed automatically without exposing raw tokens in the UI.
 - **Visible Monitoring Target Indicator**: Clearly distinguishes **`Local Machine`**, **`Connected Remote Device`**, and **`Cloud Host`** in the sidebar and dashboard header.
 - **CPU, RAM & Disk Monitoring**: Tracks live CPU %, per-core usage, Unix load average, RAM and swap usage, and all accessible relevant disk partitions (excluding pseudo-filesystems such as `tmpfs` and `squashfs`).
 - **Network Monitoring & Speed Calculation**: Displays total bytes sent/received, per-interface details, and calculated upload/download speeds from successive counter readings.
@@ -156,12 +156,18 @@ systempulse/
 │   ├── processes.py            # Top CPU and RAM processes (cmdline omitted)
 │   ├── resource_monitoring.py  # Detailed live/historical charts and CSV downloads
 │   ├── services.py             # Read-only service status view
-│   ├── settings.py             # Thresholds, refresh, services, remote tokens, retention, CSVs
+│   ├── settings.py             # Thresholds, refresh, services, devices, retention, CSVs
 │   ├── system_information.py   # Host hardware, OS, environment, and privilege details
 │   └── system_logs.py          # Safe read-only OS log viewer
+├── scripts/
+│   ├── install_linux_agent.sh  # One-time non-root Linux agent installer & systemd setup
+│   └── uninstall_linux_agent.sh# Stops systemd service and removes agent/credentials
+├── systemd/
+│   └── systempulse-agent.service # Reference systemd --user unit template
 ├── tests/
 │   ├── test_app_e2e.py                 # End-to-end Streamlit UI flow test
 │   ├── test_auth.py                    # Hashing, validation, registration, and login tests
+│   ├── test_automatic_linux_agent.py   # Auto-registration, rotation, reconnect & discovery tests
 │   ├── test_backend_api.py             # FastAPI /health, devices, heartbeat & metrics tests
 │   ├── test_cross_platform_and_remote.py # Cloud, Windows mock, permission & remote agent tests
 │   ├── test_database.py                # SQLite persistence, user isolation, and cleanup tests
@@ -391,19 +397,30 @@ uvicorn backend.main:app --host 127.0.0.1 --port 8000
 - **AWS EC2 (`t2.micro` / `t3.micro` Ubuntu + Nginx + Let's Encrypt HTTPS)**: **$0/month** during the 12-month AWS Free Tier, then **~$8–10/month** (persistent EBS volume included).
 - **PaaS Backend Hosting (Render / Railway / Fly.io)**: Free hobby tiers exist with sleep/ephemeral limits; always-on persistent disk typically costs **~$5–10/month**.
 
-### 3. Local Monitoring Agent (On Your Ubuntu or Windows PC)
+### 3. Automatic One-Time Linux Monitoring Agent
 
-1. Log in to the Dashboard and open **Settings → Remote Monitoring Agents**.
-2. Create an agent name (for example, `Dipin Ubuntu Laptop` or `Office Windows PC`) and copy the one-time Bearer token.
-3. Run the agent on that computer:
+You do **not** need to copy tokens or start the agent manually after every login:
+
+1. Register/log in once on your Streamlit Cloud dashboard (so your account exists on the backend).
+2. Run the one-time installer on your Linux computer:
    ```bash
-   # Linux / macOS
-   python3 agent/remote_agent.py --server https://api.your-systempulse-backend.example.com --token <YOUR_TOKEN>
-
-   # Windows (PowerShell)
-   python agent\remote_agent.py --server https://api.your-systempulse-backend.example.com --token <YOUR_TOKEN>
+   git clone https://github.com/Johnwickx812/systempulse-system-monitor.git
+   cd systempulse-system-monitor
+   bash scripts/install_linux_agent.sh --server https://systempulse-system-monitor.onrender.com
    ```
-4. The agent enforces `https://` for all remote hosts (`http://` is permitted only for `127.0.0.1` / `localhost` testing) and sends metrics every 15 seconds.
+3. Enter your SystemPulse email and password when prompted once. The installer automatically:
+   - Installs `psutil` inside an isolated user virtual environment (`~/.local/share/systempulse-agent/.venv`)
+   - Registers your machine and saves scoped device credentials in `~/.config/systempulse/agent_credentials.json` (`chmod 600`)
+   - Enables and starts `systempulse-agent.service` under `systemd --user` (non-root, auto-restarts on failure)
+4. To rotate credentials later without exposing raw tokens in the dashboard:
+   ```bash
+   python3 ~/.local/share/systempulse-agent/agent/remote_agent.py --rotate
+   systemctl --user restart systempulse-agent.service
+   ```
+5. To uninstall completely:
+   ```bash
+   bash scripts/uninstall_linux_agent.sh
+   ```
 
 ---
 
@@ -414,7 +431,7 @@ uvicorn backend.main:app --host 127.0.0.1 --port 8000
 - **SQLite Concurrency**: SQLite (`WAL` mode) works reliably for single-user / small-team deployments on one backend server; multi-instance backend scaling would require PostgreSQL in the future.
 - **Mobile Browser Viewing Only**: The responsive layout works on mobile browsers for viewing the dashboard, but does **not** monitor a smartphone's internal Android or iOS hardware.
 - **OS Permission Dependencies**: Some Linux hardware DMI files or `journalctl` logs require appropriate group permissions (`systemd-journal` / `adm`).
-- **Environment Verification Scope**: Core logic, local Ubuntu execution, mocked Windows/cloud/permission paths, FastAPI Backend API (`TestClient`), and a live end-to-end `uvicorn` + `agent/remote_agent.py` + Streamlit `AppTest` flow were executed and passed on Ubuntu Linux (`28/28` tests). Live deployment on physical Windows 10/11 hardware, Streamlit Community Cloud, and a public HTTPS domain was not executed in this workspace.
+- **Environment Verification Scope**: Core logic, local Ubuntu execution, mocked Windows/cloud/permission paths, FastAPI Backend API (`TestClient`), live `uvicorn` + `agent/remote_agent.py` + Streamlit `AppTest` discovery/rotation/revocation, and the real Ubuntu `install_linux_agent.sh` / `systemd --user` / `uninstall_linux_agent.sh` flow were executed and passed on Ubuntu Linux (`33/33` pytest tests). Live deployment on physical Windows 10/11 hardware and Streamlit Community Cloud's hosted runtime was not executed in this workspace.
 
 ---
 

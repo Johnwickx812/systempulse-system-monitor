@@ -14,6 +14,7 @@ from pages import (
     build_usage_line_chart,
     fetch_context_alerts,
     fetch_context_metrics,
+    format_connection_status,
     render_metric_card,
     render_status_badge,
     show_dataframe,
@@ -60,12 +61,16 @@ def render(context: dict[str, Any]) -> None:
         )
 
     if context.get("is_remote"):
-        conn_stat = context.get("remote_connection_status", "Offline")
-        st.info(
+        conn_stat = format_connection_status(context.get("remote_connection_status"))
+        msg_text = (
             f"Viewing **Connected Remote Device** (`{context.get('remote_agent_name')}`) — "
-            f"Connection status: **{conn_stat}** "
-            f"(last heartbeat: {format_utc_to_local(context.get('remote_last_seen_at'))})."
+            f"Status: **{conn_stat}** "
+            f"(last update: {format_utc_to_local(context.get('remote_last_seen_at'))})."
         )
+        if conn_stat == "Disconnected":
+            st.warning(msg_text + " Waiting for the Linux agent to reconnect automatically.")
+        else:
+            st.info(msg_text)
     elif env_info.get("is_cloud"):
         st.info(env_info.get("explanation", "Monitoring the cloud host running SystemPulse."))
 

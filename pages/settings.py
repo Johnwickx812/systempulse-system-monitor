@@ -9,13 +9,19 @@ import streamlit as st
 from config import MAX_REFRESH_INTERVAL_SEC, MIN_REFRESH_INTERVAL_SEC, get_backend_url
 from database import (
     cleanup_old_records,
-    create_remote_agent,
     format_utc_to_local,
     list_remote_agents,
     revoke_remote_agent,
+    rotate_remote_agent_token,
     update_monitoring_config,
 )
-from pages import fetch_context_alerts, fetch_context_metrics, render_status_badge
+from pages import (
+    fetch_context_alerts,
+    fetch_context_metrics,
+    format_connection_status,
+    render_linux_enrollment_card,
+    render_status_badge,
+)
 from reports import (
     export_alerts_csv,
     export_cpu_csv,
@@ -126,67 +132,56 @@ def render(context: dict[str, Any]) -> None:
     backend_url = get_backend_url() or "https://your-backend-host.example.com"
 
     st.divider()
-    st.markdown("#### Remote Monitoring Agents (Ubuntu / Windows)")
-    st.caption(
-        "Connect your Ubuntu or Windows computer to SystemPulse by generating a per-device "
-        "token below and running `agent/remote_agent.py` against your HTTPS FastAPI Backend."
-    )
+    st.markdown("#### Remote Monitoring Devices (Linux)")
+    render_linux_enrollment_card(backend_url, user["email"], key_prefix="settings")
 
-    with st.form("create_remote_agent_form"):
-        new_agent_name = st.text_input("New Agent Name", placeholder="e.g. Dipin Ubuntu Laptop")
-        create_agent_btn = st.form_submit_button("Generate Remote Agent Token")
-
-    if create_agent_btn:
-        if not new_agent_name.strip():
-            st.error("Please enter an agent name.")
-        else:
-            if backend_client and backend_token:
-                agent_id, raw_token = backend_client.create_agent(backend_token, new_agent_name.strip())
-            else:
-                agent_id, raw_token = create_remote_agent(user["id"], new_agent_name.strip())
-            st.session_state["newly_created_agent_token"] = {
-                "id": agent_id,
-                "name": new_agent_name.strip(),
-                "token": raw_token,
-            }
-            st.success(f"Created remote agent '{new_agent_name.strip()}'. Copy your token now—it will not be shown again.")
-
-    created_info = st.session_state.get("newly_created_agent_token")
-    if created_info:
-        st.warning(
-            f"**One-Time Token for `{created_info['name']}`** (only its SHA-256 hash is stored):"
-        )
-        st.code(created_info["token"], language="text")
-        st.caption("Run on your Ubuntu or Windows computer:")
-        st.code(
-            f"python agent/remote_agent.py --server {backend_url} --token {created_info['token']}",
-            language="bash",
-        )
-
+    st.markdown("##### Registered Devices")
     agents = backend_client.list_agents(backend_token) if (backend_client and backend_token) else list_remote_agents(user["id"])
     if agents:
         for ag in agents:
-            col_a, col_b, col_c = st.columns([2.5, 1.5, 1])
+            ui_status = format_connection_status(ag.get("connection_status"))
+            col_a, col_b, col_c, col_d = st.columns([2.4, 1.2, 1.1, 0.9])
             with col_a:
-                host_txt = f"{ag['hostname']} ({ag['os_name']})" if ag.get("hostname") else "Awaiting first check-in"
+                host_txt = f"{ag['hostname']} ({ag['os_name']})" if ag.get("hostname") else "Awaiting initial check-in"
                 st.markdown(f"**{ag['agent_name']}** — {host_txt}")
                 st.caption(
-                    f"Token prefix: `{ag['token_prefix']}...` | "
-                    f"Last seen: {format_utc_to_local(ag.get('last_seen_at'))}"
+                    f"Credential ID: `{ag['token_prefix']}...` | "
+                    f"Last update: {format_utc_to_local(ag.get('last_seen_at'))}"
                 )
             with col_b:
-                st.markdown(render_status_badge(ag["connection_status"]), unsafe_allow_html=True)
+                st.markdown(render_status_badge(ui_status), unsafe_allow_html=True)
             with col_c:
+                if st.button("Rotate Key", key=f"rotate_agent_{ag['id']}"):
+                    if backend_client and backend_token:
+                        backend_client.rotate_agent(backend_token, ag["id"])
+                    else:
+                        rotate_remote_agent_token(user["id"], ag["id"])
+                    st.session_state["rotated_notice"] = (
+                        f"Credential rotated for '{ag['agent_name']}'. The previous credential is "
+                        "now invalid (raw tokens are never displayed here). Run `python3 "
+                        "~/.local/share/systempulse-agent/agent/remote_agent.py --rotate && "
+                        "systemctl --user restart systempulse-agent` on that Linux machine."
+                    )
+                    st.rerun()
+            with col_d:
                 if st.button("Revoke", key=f"revoke_agent_{ag['id']}"):
                     if backend_client and backend_token:
                         backend_client.revoke_agent(backend_token, ag["id"])
                     else:
                         revoke_remote_agent(user["id"], ag["id"])
                     if st.session_state.get("selected_target") == f"agent:{ag['id']}":
-                        st.session_state["selected_target"] = "host"
+                        st.session_state.pop("selected_target", None)
                     st.rerun()
+
+        if st.session_state.get("rotated_notice"):
+            st.info(st.session_state.pop("rotated_notice"))
     else:
-        st.info("No active remote agents registered yet.")
+        st.info("No Linux devices registered yet. Status: **Setup Required**.")
+
+    st.caption(
+        "To uninstall the agent from a Linux computer anytime: "
+        "`bash ~/.local/share/systempulse-agent/scripts/uninstall_linux_agent.sh`"
+    )
 
     st.divider()
     st.markdown("#### Database Maintenance")
@@ -205,6 +200,9 @@ def render(context: dict[str, Any]) -> None:
 
     st.divider()
     st.markdown("#### Download Historical CSV Reports")
+    if device_id is None:
+        st.info("Connect your Linux device to export device metric and alert reports.")
+        return
     metrics = fetch_context_metrics(context, hours=None, limit=5000)
     alerts = fetch_context_alerts(context, limit=5000)
     hostname = device_info["hostname"]

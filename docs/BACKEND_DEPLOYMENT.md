@@ -74,28 +74,23 @@ Deploying `backend/main.py` on **Render** (or another HTTPS Python host) gives y
 
 ---
 
-## 6. Connect Your Personal Ubuntu or Windows Computer
+## 6. Connect Your Personal Linux Computer (One-Time Setup)
+
+You do **not** need to generate or copy-paste device tokens manually.
 
 1. Open your Streamlit Community Cloud dashboard, register an account, and log in.
-2. Go to **Settings → Remote Monitoring Agents**, enter a name (e.g. `My Ubuntu Laptop`), and click **Generate Remote Agent Token**.
-3. Copy the one-time token (never commit it to Git or share it publicly).
-4. Run the lightweight agent on your computer:
-
-   **Ubuntu / Linux:**
+2. Run the one-time installer on your Ubuntu/Linux machine:
    ```bash
-   cd systempulse
-   source .venv/bin/activate
-   python3 agent/remote_agent.py --server https://systempulse-backend.onrender.com --token "<YOUR_DEVICE_TOKEN>"
+   git clone https://github.com/Johnwickx812/systempulse-system-monitor.git
+   cd systempulse-system-monitor
+   bash scripts/install_linux_agent.sh --server https://systempulse-system-monitor.onrender.com
    ```
-
-   **Windows (PowerShell):**
-   ```powershell
-   cd systempulse
-   .\.venv\Scripts\Activate.ps1
-   python agent\remote_agent.py --server https://systempulse-backend.onrender.com --token "<YOUR_DEVICE_TOKEN>"
+3. Enter your SystemPulse email and password once. The script automatically registers your host, saves `0600` credentials to `~/.config/systempulse/agent_credentials.json`, and starts `systempulse-agent.service` (`systemd --user`).
+4. Every time you log into Streamlit Community Cloud, your registered Linux machine is discovered and displayed automatically.
+5. **Uninstall anytime**:
+   ```bash
+   bash scripts/uninstall_linux_agent.sh
    ```
-
-5. Switch the sidebar target to **`Connected Remote Device`** to view live metrics, charts, processes, services, and CSV exports from your computer.
 
 ---
 
