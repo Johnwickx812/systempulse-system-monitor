@@ -98,7 +98,7 @@ git --version
 Clone your GitHub repository onto the EC2 instance:
 
 ```bash
-git clone https://github.com/<YOUR_GITHUB_USERNAME>/systempulse-system-monitor.git
+git clone https://github.com/Johnwickx812/systempulse-system-monitor.git
 cd systempulse-system-monitor
 ```
 

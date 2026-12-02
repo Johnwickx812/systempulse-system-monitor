@@ -187,7 +187,7 @@ Ensure **Python 3.10 or newer** is installed:
 ### 2. Clone the GitHub Repository
 
 ```bash
-git clone https://github.com/<YOUR_GITHUB_USERNAME>/systempulse-system-monitor.git
+git clone https://github.com/Johnwickx812/systempulse-system-monitor.git
 cd systempulse-system-monitor
 ```
 
@@ -390,5 +390,6 @@ Building and reviewing this project demonstrates practical hands-on skills in:
 
 ## Author and License
 
-- **Author / GitHub**: Configure your GitHub profile URL here once connected (no personal details are hardcoded in this repository).
+- **Author**: Dipin Dev — [github.com/Johnwickx812](https://github.com/Johnwickx812)
+- **Repository**: [systempulse-system-monitor](https://github.com/Johnwickx812/systempulse-system-monitor)
 - **License**: Released under the [MIT License](LICENSE).
