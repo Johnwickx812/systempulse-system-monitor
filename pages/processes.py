@@ -25,7 +25,14 @@ def render(context: dict[str, Any]) -> None:
     with c_filter:
         name_filter = st.text_input("Filter by process name (optional)", placeholder="e.g. python, chrome").strip().lower()
 
-    procs = collect_top_processes(limit=50 if name_filter else top_n)
+    if context.get("is_remote"):
+        procs = context["processes"]
+    else:
+        procs = collect_top_processes(limit=50 if name_filter else top_n)
+
+    if procs.get("error"):
+        st.warning(procs["error"])
+
     render_metric_card("Active Accessible Processes", str(procs["total_count"]), "Processes visible to the monitoring user")
 
     def _filter_rows(items: list[dict[str, Any]]) -> list[dict[str, Any]]:

@@ -9,17 +9,32 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from config import STATUS_CRITICAL, STATUS_NORMAL, STATUS_UNAVAILABLE, STATUS_WARNING
+from config import (
+    STATUS_CRITICAL,
+    STATUS_NORMAL,
+    STATUS_UNAVAILABLE,
+    STATUS_WARNING,
+    TARGET_CLOUD,
+    TARGET_LOCAL,
+    TARGET_REMOTE,
+)
+from database import get_alert_history, get_metrics_history
 
 STATUS_COLORS: dict[str, tuple[str, str]] = {
     STATUS_NORMAL: ("#10B981", "rgba(16, 185, 129, 0.14)"),
     "Running": ("#10B981", "rgba(16, 185, 129, 0.14)"),
+    "Online": ("#10B981", "rgba(16, 185, 129, 0.14)"),
     STATUS_WARNING: ("#F59E0B", "rgba(245, 158, 11, 0.16)"),
     "Stopped": ("#F59E0B", "rgba(245, 158, 11, 0.16)"),
+    "Offline": ("#F59E0B", "rgba(245, 158, 11, 0.16)"),
     STATUS_CRITICAL: ("#EF4444", "rgba(239, 68, 68, 0.16)"),
     STATUS_UNAVAILABLE: ("#94A3B8", "rgba(148, 163, 184, 0.14)"),
     "Unavailable": ("#94A3B8", "rgba(148, 163, 184, 0.14)"),
     "Not Installed": ("#94A3B8", "rgba(148, 163, 184, 0.14)"),
+    "Never Connected": ("#94A3B8", "rgba(148, 163, 184, 0.14)"),
+    TARGET_LOCAL: ("#38BDF8", "rgba(56, 189, 248, 0.15)"),
+    TARGET_CLOUD: ("#A78BFA", "rgba(167, 139, 250, 0.16)"),
+    TARGET_REMOTE: ("#2DD4BF", "rgba(45, 212, 191, 0.16)"),
 }
 
 
@@ -218,3 +233,49 @@ def show_dataframe(df: pd.DataFrame) -> None:
         st.dataframe(df, width="stretch", hide_index=True)
     except TypeError:
         st.dataframe(df, use_container_width=True, hide_index=True)
+
+
+def fetch_context_metrics(
+    context: dict[str, Any],
+    hours: int | None = 24,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    """Retrieve historical metrics either from the Backend API or local SQLite."""
+    backend_client = context.get("backend_client")
+    backend_token = context.get("backend_token")
+    if backend_client and backend_token and context.get("is_remote"):
+        return backend_client.get_device_metrics(
+            backend_token,
+            device_id=context["device_id"],
+            hours=hours,
+            limit=limit,
+        )
+    return get_metrics_history(
+        context["user"]["id"],
+        device_id=context["device_id"],
+        hours=hours,
+        limit=limit,
+    )
+
+
+def fetch_context_alerts(
+    context: dict[str, Any],
+    severity: str | None = None,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Retrieve stored alerts either from the Backend API or local SQLite."""
+    backend_client = context.get("backend_client")
+    backend_token = context.get("backend_token")
+    if backend_client and backend_token and context.get("is_remote"):
+        return backend_client.get_device_alerts(
+            backend_token,
+            device_id=context["device_id"],
+            severity=severity,
+            limit=limit,
+        )
+    return get_alert_history(
+        user_id=context["user"]["id"],
+        device_id=context["device_id"],
+        severity=severity,
+        limit=limit,
+    )

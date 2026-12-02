@@ -136,7 +136,29 @@ flowchart LR
 
 ---
 
-## 4. SQLite Database Schema
+## 4. Dual-Mode Remote Architecture (Ubuntu / Windows → FastAPI Backend → Streamlit Cloud)
+
+Because browser JavaScript cannot access a visitor's local OS and Streamlit Community Cloud neither exposes incoming REST endpoints nor provides permanent local disk, remote device monitoring separates the **Backend API** (`backend/main.py`) from the **Streamlit Dashboard** (`app.py`):
+
+```mermaid
+flowchart LR
+    LocalPC["User Ubuntu / Windows PC (agent/remote_agent.py)"] -->|"Outbound HTTPS POST /api/v1/ingest + Device Token"| ReverseProxy["TLS Reverse Proxy (Nginx / Caddy / Cloud LB)"]
+    ReverseProxy --> FastAPI["FastAPI Backend API (backend/main.py)"]
+    FastAPI -->|"SHA-256 Token Check + Parameterized SQL"| SharedDB[("Persistent SQLite DB (data/systempulse.db)")]
+    StreamlitCloud["Streamlit Cloud Dashboard (app.py + backend_client.py)"] -->|"HTTPS + User Bearer Session Token"| ReverseProxy
+    FastAPI -->|"Snapshots, History, Alerts & Config"| StreamlitCloud
+```
+
+- **Mode 1 (`Local Machine`)**: `SYSTEMPULSE_BACKEND_URL` is unset; Streamlit reads/writes local SQLite directly.
+- **Mode 2 (`Connected Remote Device`)**: `SYSTEMPULSE_BACKEND_URL` points to the FastAPI Backend over HTTPS; users register/log in against the backend (`user_sessions`), generate per-device tokens (`remote_agents`), and view live + historical telemetry for multiple connected devices.
+- **Mode 3 (`Cloud Host`)**: When hosted on Streamlit Cloud with no remote device selected/connected, Streamlit displays the Cloud Host's actual container metrics clearly labeled `Cloud Host`.
+
+- **Token Security**: Raw user session tokens and device tokens are never stored in plaintext; SQLite stores only SHA-256 hashes (`user_sessions.token_hash`, `remote_agents.token_hash`).
+- **Transport Security**: Both `agent/remote_agent.py` and `backend_client.py` refuse plain `http://` URLs for non-localhost destinations.
+
+---
+
+## 5. SQLite Database Schema
 
 All tables associate monitoring data with `user_id` (and `device_id` where applicable) and cascade deletions cleanly.
 
@@ -151,6 +173,32 @@ erDiagram
     devices ||--o{ service_status : reports
     devices ||--o{ alert_history : triggers
     devices ||--o{ alert_states : tracks
+    users ||--o{ remote_agents : registers
+    remote_agents ||--o| remote_snapshots : caches
+
+    remote_agents {
+        int id PK
+        int user_id FK
+        int device_id FK
+        text agent_name
+        text token_hash UK
+        text token_prefix
+        text last_seen_at
+        text created_at
+        int is_revoked
+    }
+
+    remote_snapshots {
+        int agent_id PK
+        int user_id FK
+        int device_id FK
+        text device_info_json
+        text snapshot_json
+        text services_json
+        text processes_json
+        text health_json
+        text updated_at
+    }
 
     users {
         int id PK

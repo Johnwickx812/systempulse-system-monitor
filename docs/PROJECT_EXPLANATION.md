@@ -77,13 +77,20 @@ Stores application constants and defaults:
 - `register_user(...)`: Validates full name, email regex format, minimum password length (8 characters), matching confirmation password, and checks that the email is not already registered before saving to SQLite.
 - `authenticate_user(...)`: Verifies credentials and returns a safe user dictionary (without `password_hash` or `password_salt`) to store in `st.session_state["authenticated_user"]`.
 
-### `device_info.py` (Automatic Machine Detection)
-Runs `collect_device_info()` after login to identify the **machine running Python**:
+### `device_info.py` (Automatic Machine & Environment Detection)
+Runs `collect_device_info()` after login to identify the **machine running Python** and classify the execution environment via `detect_execution_environment()`:
+- Displays **`Cloud Host`** when running inside Streamlit Community Cloud (`/mount/src`, `STREAMLIT_SHARING_MODE`, `STREAMLIT_CLOUD`), a container (`/.dockerenv`, `/proc/1/cgroup`), or a cloud VM hypervisor (e.g., `Amazon EC2` DMI).
+- Displays **`Local Machine`** when running directly on a user's Ubuntu/Linux or Windows PC.
+- Displays **`Remote Agent`** only when the user registers and selects a connected remote agent.
 - Uses `socket.gethostname()`, `platform.system()`, `platform.architecture()`, `getpass.getuser()`, and `psutil.boot_time()`.
 - On Linux, reads `/etc/os-release` for the friendly OS name, `/proc/cpuinfo` for the CPU model, and `/sys/class/dmi/id/` (`sys_vendor`, `product_name`) for manufacturer and model.
-- On Windows, runs a safe PowerShell CIM query (`Get-CimInstance -ClassName Win32_ComputerSystem`) to read manufacturer and model.
-- Checks admin/root privileges using `os.geteuid() == 0` on Linux or `ctypes.windll.shell32.IsUserAnAdmin()` on Windows.
-- **Practical example**: If a file like `/sys/class/dmi/id/product_name` cannot be read inside a restricted VM, it safely returns `"Not available"` instead of crashing.
+- On Windows, runs safe PowerShell CIM queries (`Win32_ComputerSystem` and `Win32_Processor`) when available.
+- **Practical example**: If any system call is restricted inside a cloud container, SystemPulse safely returns `"Not available"` instead of crashing.
+
+### `agent/remote_agent.py`, `backend/main.py` & `backend_client.py` (Dual-Mode Remote Monitoring)
+- `backend/main.py` is a **FastAPI** Backend API providing authenticated user login/registration (`user_sessions`), per-device token management (`remote_agents`), Pydantic-validated telemetry ingestion (`POST /api/v1/ingest`), and user-scoped retrieval of snapshots, historical metrics, alerts, and settings.
+- `agent/remote_agent.py` runs locally on your Ubuntu or Windows computer, gathers telemetry with the same `device_info`, `monitor`, and `services` modules, and posts JSON over **HTTPS** with a Bearer device token.
+- `backend_client.py` lets the Streamlit Dashboard (for example, on Streamlit Community Cloud with `SYSTEMPULSE_BACKEND_URL` configured) communicate securely over HTTPS with the FastAPI Backend so you can monitor your personal computers remotely (`Connected Remote Device`).
 
 ### `monitor.py` (How `psutil` Collects Metrics)
 `psutil` (Process and System Utilities) is a Python library that talks to the operating system kernel to read resource numbers without needing to parse messy text commands:

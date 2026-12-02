@@ -3,9 +3,6 @@
 showSidebarNavigation = false
 
 [server]
-# Safe default: bind only to localhost so the dashboard and SQLite data are not exposed publicly
-address = "127.0.0.1"
-port = 8501
 headless = true
 
 [theme]

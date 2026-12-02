@@ -1,7 +1,8 @@
-"""Automatic device and OS environment detection for SystemPulse.
+"""Automatic device, OS, and execution-environment detection for SystemPulse.
 
 Detects information about the host computer running the Python monitoring
-application (not the remote browser client when accessed over a network).
+process (local machine, cloud VM, or Streamlit Community Cloud container) —
+not the remote browser client when accessed over a network.
 """
 
 from __future__ import annotations
@@ -19,11 +20,12 @@ from typing import Any
 
 import psutil
 
+from config import TARGET_CLOUD, TARGET_LOCAL
 
 DEPLOYMENT_LIMITATION_NOTE = (
     "SystemPulse detects hardware, OS, and privilege details of the machine "
-    "running the Python monitoring server (for example, an AWS EC2 instance if "
-    "deployed in the cloud) — not the remote browser user's personal laptop."
+    "running the Python monitoring process (such as a local PC, an AWS EC2 VM, "
+    "or a Streamlit Community Cloud container) — not the remote browser user's personal laptop."
 )
 
 
@@ -133,6 +135,26 @@ def _get_windows_hardware_vendor_model() -> tuple[str, str]:
     return "Not available", "Not available"
 
 
+def _get_windows_cpu_model() -> str | None:
+    """Query processor display name via PowerShell CIM on Windows."""
+    ps_command = (
+        "(Get-CimInstance -ClassName Win32_Processor | Select-Object -First 1 -ExpandProperty Name)"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_command],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def detect_hardware_vendor_model() -> tuple[str, str]:
     """Detect computer manufacturer and model for the current OS."""
     system = platform.system().lower()
@@ -161,16 +183,95 @@ def detect_os_username() -> str:
     """Safely detect the current operating system username running the process."""
     try:
         user = getpass.getuser()
-        return user if user else "Not available"
+        if user:
+            return user
     except Exception:
-        return os.environ.get("USER") or os.environ.get("USERNAME") or "Not available"
+        pass
+    return os.environ.get("USER") or os.environ.get("USERNAME") or "Not available"
+
+
+def _is_container_environment() -> bool:
+    """Detect whether the Python process runs inside a Linux container."""
+    if Path("/.dockerenv").exists():
+        return True
+    cgroup_path = Path("/proc/1/cgroup")
+    if cgroup_path.is_file():
+        try:
+            text = cgroup_path.read_text(encoding="utf-8", errors="replace").lower()
+            if any(marker in text for marker in ("docker", "kubepods", "containerd", "lxc")):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def detect_execution_environment(manufacturer: str = "", model: str = "") -> dict[str, Any]:
+    """Detect whether SystemPulse is running locally, in Streamlit Cloud, or on a Cloud VM."""
+    # Explicit Streamlit Community Cloud environment markers
+    if (
+        os.environ.get("STREAMLIT_SHARING_MODE")
+        or os.environ.get("STREAMLIT_CLOUD")
+        or (Path("/mount/src").is_dir() and os.environ.get("USER") == "adminuser")
+        or Path("/mount/src").is_dir()
+    ):
+        return {
+            "target_type": TARGET_CLOUD,
+            "environment_label": "Streamlit Community Cloud",
+            "is_cloud": True,
+            "is_ephemeral_storage": True,
+            "explanation": (
+                "Running inside a Streamlit Community Cloud Linux container. Metrics reflect "
+                "the shared cloud container host (not your browser computer), and local SQLite "
+                "storage may reset when the cloud app sleeps or redeploys."
+            ),
+        }
+
+    # Generic container / PaaS indicators
+    paas_envs = ("RENDER", "RAILWAY_ENVIRONMENT", "FLY_APP_NAME", "DYNO", "KUBERNETES_SERVICE_HOST")
+    if any(os.environ.get(var) for var in paas_envs) or _is_container_environment():
+        return {
+            "target_type": TARGET_CLOUD,
+            "environment_label": "Container / Cloud PaaS Host",
+            "is_cloud": True,
+            "is_ephemeral_storage": True,
+            "explanation": (
+                "Running inside a containerized or PaaS environment. Metrics reflect the "
+                "container host, and some hardware/systemd facilities may be unavailable."
+            ),
+        }
+
+    # Cloud hypervisor DMI markers (e.g. AWS EC2, GCP, Azure, DigitalOcean)
+    vendor_model = f"{manufacturer} {model}".lower()
+    cloud_vm_markers = ("amazon ec2", "ec2", "google compute engine", "digitalocean", "alibaba cloud")
+    if any(marker in vendor_model for marker in cloud_vm_markers):
+        return {
+            "target_type": TARGET_CLOUD,
+            "environment_label": "Cloud Virtual Machine",
+            "is_cloud": True,
+            "is_ephemeral_storage": False,
+            "explanation": (
+                "Running on a cloud virtual machine (such as AWS EC2). Metrics reflect this "
+                "cloud server rather than the remote browser user's laptop."
+            ),
+        }
+
+    return {
+        "target_type": TARGET_LOCAL,
+        "environment_label": "Local Host",
+        "is_cloud": False,
+        "is_ephemeral_storage": False,
+        "explanation": "Running directly on the local operating system.",
+    }
 
 
 def collect_device_info() -> dict[str, Any]:
     """Collect comprehensive, safe system and hardware information for the host."""
     system_name = platform.system() or "Not available"
     machine = platform.machine() or ""
-    arch_bits = platform.architecture()[0] or "Not available"
+    try:
+        arch_bits = platform.architecture()[0] or "Not available"
+    except OSError:
+        arch_bits = "Not available"
     architecture = f"{arch_bits} ({machine})" if machine else arch_bits
 
     os_version = platform.version() or platform.release() or "Not available"
@@ -188,21 +289,44 @@ def collect_device_info() -> dict[str, Any]:
         linux_cpu = _get_linux_cpu_model()
         if linux_cpu:
             processor = linux_cpu
+    elif system_name.lower() == "windows" and (not processor or "family" in processor.lower()):
+        win_cpu = _get_windows_cpu_model()
+        if win_cpu:
+            processor = win_cpu
     if not processor:
         processor = machine or "Not available"
 
-    logical_cores = psutil.cpu_count(logical=True)
-    physical_cores = psutil.cpu_count(logical=False)
-    total_ram_bytes = int(psutil.virtual_memory().total)
+    try:
+        logical_cores = psutil.cpu_count(logical=True)
+        physical_cores = psutil.cpu_count(logical=False)
+    except OSError:
+        logical_cores = None
+        physical_cores = None
 
-    boot_ts = psutil.boot_time()
-    boot_dt_utc = datetime.fromtimestamp(boot_ts, tz=timezone.utc)
-    uptime_seconds = max(0, int(datetime.now(timezone.utc).timestamp() - boot_ts))
+    total_ram_bytes: int | None = None
+    try:
+        total_ram_bytes = int(psutil.virtual_memory().total)
+    except (OSError, RuntimeError):
+        total_ram_bytes = None
+
+    boot_time_utc: str | None = None
+    boot_time_local = "Not available"
+    uptime_seconds: int | None = None
+    try:
+        boot_ts = psutil.boot_time()
+        boot_dt_utc = datetime.fromtimestamp(boot_ts, tz=timezone.utc)
+        boot_time_utc = boot_dt_utc.isoformat()
+        boot_time_local = boot_dt_utc.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+        uptime_seconds = max(0, int(datetime.now(timezone.utc).timestamp() - boot_ts))
+    except (OSError, RuntimeError, OverflowError, ValueError):
+        pass
 
     try:
-        hostname = socket.gethostname() or platform.node() or "Not available"
+        hostname = socket.gethostname() or platform.node() or os.environ.get("COMPUTERNAME") or "Not available"
     except OSError:
-        hostname = platform.node() or "Not available"
+        hostname = platform.node() or os.environ.get("COMPUTERNAME") or "Not available"
+
+    environment = detect_execution_environment(manufacturer=manufacturer, model=model)
 
     return {
         "hostname": hostname,
@@ -218,8 +342,9 @@ def collect_device_info() -> dict[str, Any]:
         "physical_cores": physical_cores,
         "total_ram_bytes": total_ram_bytes,
         "total_ram_formatted": format_bytes(total_ram_bytes),
-        "boot_time_utc": boot_dt_utc.isoformat(),
-        "boot_time_local": boot_dt_utc.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "boot_time_utc": boot_time_utc,
+        "boot_time_local": boot_time_local,
         "uptime_seconds": uptime_seconds,
         "uptime_formatted": format_uptime(uptime_seconds),
+        "environment": environment,
     }

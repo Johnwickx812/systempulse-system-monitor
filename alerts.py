@@ -94,34 +94,43 @@ def evaluate_and_record_alerts(
     recorded_at = snapshot["recorded_at"]
     new_alerts: list[dict[str, Any]] = []
 
-    checks: list[dict[str, str]] = [
-        {
-            "key": "metric:CPU",
-            "alert_type": "THRESHOLD",
-            "metric_or_service": "CPU",
-            "actual_value": f"{snapshot['cpu']['usage_percent']:.1f}%",
-            "threshold_value": (
-                f"Warn {thresholds['cpu_warning']:.0f}% / Crit {thresholds['cpu_critical']:.0f}%"
-            ),
-            "severity": snapshot["cpu"]["status"],
-            "warn_msg": f"CPU usage reached {snapshot['cpu']['usage_percent']:.1f}% (warning >= {thresholds['cpu_warning']:.0f}%).",
-            "crit_msg": f"CPU usage reached {snapshot['cpu']['usage_percent']:.1f}% (critical >= {thresholds['cpu_critical']:.0f}%).",
-            "rec_msg": f"CPU usage recovered to {snapshot['cpu']['usage_percent']:.1f}%.",
-        },
-        {
-            "key": "metric:RAM",
-            "alert_type": "THRESHOLD",
-            "metric_or_service": "RAM",
-            "actual_value": f"{snapshot['ram']['percent']:.1f}%",
-            "threshold_value": (
-                f"Warn {thresholds['ram_warning']:.0f}% / Crit {thresholds['ram_critical']:.0f}%"
-            ),
-            "severity": snapshot["ram"]["status"],
-            "warn_msg": f"RAM usage reached {snapshot['ram']['percent']:.1f}% (warning >= {thresholds['ram_warning']:.0f}%).",
-            "crit_msg": f"RAM usage reached {snapshot['ram']['percent']:.1f}% (critical >= {thresholds['ram_critical']:.0f}%).",
-            "rec_msg": f"RAM usage recovered to {snapshot['ram']['percent']:.1f}%.",
-        },
-    ]
+    checks: list[dict[str, str]] = []
+
+    cpu_val = snapshot["cpu"].get("usage_percent")
+    if cpu_val is not None:
+        checks.append(
+            {
+                "key": "metric:CPU",
+                "alert_type": "THRESHOLD",
+                "metric_or_service": "CPU",
+                "actual_value": f"{cpu_val:.1f}%",
+                "threshold_value": (
+                    f"Warn {thresholds['cpu_warning']:.0f}% / Crit {thresholds['cpu_critical']:.0f}%"
+                ),
+                "severity": snapshot["cpu"]["status"],
+                "warn_msg": f"CPU usage reached {cpu_val:.1f}% (warning >= {thresholds['cpu_warning']:.0f}%).",
+                "crit_msg": f"CPU usage reached {cpu_val:.1f}% (critical >= {thresholds['cpu_critical']:.0f}%).",
+                "rec_msg": f"CPU usage recovered to {cpu_val:.1f}%.",
+            }
+        )
+
+    ram_val = snapshot["ram"].get("percent")
+    if ram_val is not None:
+        checks.append(
+            {
+                "key": "metric:RAM",
+                "alert_type": "THRESHOLD",
+                "metric_or_service": "RAM",
+                "actual_value": f"{ram_val:.1f}%",
+                "threshold_value": (
+                    f"Warn {thresholds['ram_warning']:.0f}% / Crit {thresholds['ram_critical']:.0f}%"
+                ),
+                "severity": snapshot["ram"]["status"],
+                "warn_msg": f"RAM usage reached {ram_val:.1f}% (warning >= {thresholds['ram_warning']:.0f}%).",
+                "crit_msg": f"RAM usage reached {ram_val:.1f}% (critical >= {thresholds['ram_critical']:.0f}%).",
+                "rec_msg": f"RAM usage recovered to {ram_val:.1f}%.",
+            }
+        )
 
     disk_max = snapshot["disk"].get("max_percent")
     if disk_max is not None:

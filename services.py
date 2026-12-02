@@ -311,7 +311,8 @@ def fetch_system_logs(limit: int = 50, severity_filter: str = "all") -> dict[str
 
         ps_cmd = (
             f"Get-WinEvent -LogName {log_name}{level_clause} -MaxEvents {safe_limit} | "
-            "Select-Object TimeCreated,LevelDisplayName,ProviderName,Id,Message | "
+            "Select-Object @{Name='TimeCreated';Expression={$_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')}},"
+            "LevelDisplayName,ProviderName,Id,Message | "
             "ConvertTo-Json -Compress"
         )
         try:

@@ -151,14 +151,14 @@ pytest -v
 
 ## 14. Streamlit Startup (Manual Test)
 
-Run Streamlit manually first to verify there are no errors:
+Run Streamlit manually first to verify there are no errors (explicitly binding `--server.address 127.0.0.1` so it stays local until proxied):
 
 ```bash
 source .venv/bin/activate
-streamlit run app.py
+streamlit run app.py --server.address 127.0.0.1
 ```
 
-By default, `.streamlit/config.toml` binds to `127.0.0.1:8501`. Press `Ctrl+C` to stop the manual test when ready to configure `systemd`.
+Press `Ctrl+C` to stop the manual test when ready to configure `systemd`.
 
 ---
 

@@ -9,9 +9,9 @@ import streamlit as st
 
 from alerts import HEALTH_SCORING_DOCUMENTATION
 from config import STATUS_CRITICAL, STATUS_NORMAL, STATUS_WARNING
-from database import format_utc_to_local, get_alert_history
+from database import format_utc_to_local
 from reports import export_alerts_csv, generate_report_filename
-from pages import show_dataframe
+from pages import fetch_context_alerts, show_dataframe
 
 
 def render(context: dict[str, Any]) -> None:
@@ -28,9 +28,8 @@ def render(context: dict[str, Any]) -> None:
         ["ALL", STATUS_CRITICAL, STATUS_WARNING, STATUS_NORMAL],
     )
 
-    alerts = get_alert_history(
-        user_id=user["id"],
-        device_id=device_id,
+    alerts = fetch_context_alerts(
+        context,
         severity=severity_filter,
         limit=300,
     )

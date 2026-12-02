@@ -8,10 +8,10 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from database import get_metrics_history
 from pages import (
     build_network_chart,
     build_usage_line_chart,
+    fetch_context_metrics,
     render_metric_card,
     show_dataframe,
     show_plotly,
@@ -49,30 +49,31 @@ def render(context: dict[str, Any]) -> None:
         index=2,
     )
     hours = TIMEFRAME_OPTIONS[tf_label]
-    history = get_metrics_history(user["id"], device_id=device_id, hours=hours, limit=1000)
+    history = fetch_context_metrics(context, hours=hours, limit=1000)
 
     # ---------------- CPU ----------------
     st.markdown("### CPU")
     cpu = snapshot["cpu"]
     c1, c2, c3 = st.columns(3)
     with c1:
+        cpu_str = f"{cpu['usage_percent']:.1f}%" if cpu.get("usage_percent") is not None else "Not available"
         render_metric_card(
             "CPU Utilization",
-            f"{cpu['usage_percent']:.1f}%",
+            cpu_str,
             f"Warn {config['cpu_warning']:.0f}% / Crit {config['cpu_critical']:.0f}%",
             status=cpu["status"],
         )
     with c2:
-        freq_str = f"{cpu['freq_mhz']:.0f} MHz" if cpu["freq_mhz"] else "Not available"
+        freq_str = f"{cpu['freq_mhz']:.0f} MHz" if cpu.get("freq_mhz") else "Not available"
         render_metric_card(
             "Cores & Frequency",
-            f"{cpu['logical_cores']} Logical / {cpu['physical_cores']} Physical",
+            f"{cpu.get('logical_cores', 0)} Logical / {cpu.get('physical_cores', 0)} Physical",
             f"Current Frequency: {freq_str}",
         )
     with c3:
         load_str = (
             f"{cpu['load_avg'][0]} / {cpu['load_avg'][1]} / {cpu['load_avg'][2]}"
-            if cpu["load_avg"]
+            if cpu.get("load_avg")
             else "Not available on this OS"
         )
         render_metric_card("Load Average (1m / 5m / 15m)", load_str, "Unix load average")
@@ -117,9 +118,10 @@ def render(context: dict[str, Any]) -> None:
     ram = snapshot["ram"]
     r1, r2, r3 = st.columns(3)
     with r1:
+        ram_str = f"{ram['percent']:.1f}%" if ram.get("percent") is not None else "Not available"
         render_metric_card(
             "RAM Usage",
-            f"{ram['percent']:.1f}%",
+            ram_str,
             f"Warn {config['ram_warning']:.0f}% / Crit {config['ram_critical']:.0f}%",
             status=ram["status"],
         )
@@ -130,11 +132,17 @@ def render(context: dict[str, Any]) -> None:
             f"Available: {ram['available_formatted']} of {ram['total_formatted']}",
         )
     with r3:
-        render_metric_card(
-            "Swap Usage",
-            f"{ram['swap_percent']:.1f}%",
-            f"Total swap: {ram['swap_total_bytes'] / (1024**3):.2f} GB" if ram["swap_total_bytes"] else "No swap configured",
-        )
+        if ram.get("swap_available") is False or ram.get("swap_percent") is None:
+            swap_val = "Not available"
+            swap_sub = "Swap metrics restricted or unsupported in this environment"
+        else:
+            swap_val = f"{ram['swap_percent']:.1f}%"
+            swap_sub = (
+                f"Total swap: {ram['swap_total_bytes'] / (1024**3):.2f} GB"
+                if ram["swap_total_bytes"]
+                else "No swap configured"
+            )
+        render_metric_card("Swap Usage", swap_val, swap_sub)
 
     if history:
         show_plotly(

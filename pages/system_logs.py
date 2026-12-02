@@ -12,6 +12,14 @@ from services import fetch_system_logs
 def render(context: dict[str, Any]) -> None:
     """Render recent system log entries with permission and platform error handling."""
     st.subheader("System Logs (Read-Only)")
+
+    if context.get("is_remote"):
+        st.info(
+            "Live OS log streaming is only available on the host running SystemPulse directly. "
+            "Remote telemetry agents do not upload raw system logs for security and privacy."
+        )
+        return
+
     st.caption(
         "Safely displays recent system logs using native read-only facilities "
         "(`journalctl` on Linux, Windows Event Log on Windows). Arbitrary commands are not permitted."

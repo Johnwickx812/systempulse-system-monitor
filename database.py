@@ -6,8 +6,11 @@ conversion, user/device records, metric history, service status, alerts, and set
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import platform
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -20,6 +23,7 @@ from config import (
     DEFAULT_RETENTION_DAYS,
     DEFAULT_THRESHOLDS,
     DEFAULT_WINDOWS_SERVICES,
+    REMOTE_AGENT_ONLINE_WINDOW_SEC,
     get_db_path,
 )
 
@@ -87,6 +91,14 @@ def init_db(db_path: Path | str | None = None) -> None:
         password_hash TEXT NOT NULL,
         password_salt TEXT NOT NULL,
         created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
     CREATE TABLE IF NOT EXISTS devices (
@@ -193,6 +205,35 @@ def init_db(db_path: Path | str | None = None) -> None:
         updated_at TEXT NOT NULL,
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS remote_agents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        device_id INTEGER,
+        agent_name TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        token_prefix TEXT NOT NULL,
+        last_seen_at TEXT,
+        created_at TEXT NOT NULL,
+        is_revoked INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS remote_snapshots (
+        agent_id INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        device_id INTEGER NOT NULL,
+        device_info_json TEXT NOT NULL,
+        snapshot_json TEXT NOT NULL,
+        services_json TEXT NOT NULL,
+        processes_json TEXT NOT NULL,
+        health_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (agent_id) REFERENCES remote_agents(id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+    );
     """
     with get_connection(db_path) as conn:
         conn.executescript(schema_sql)
@@ -267,6 +308,77 @@ def get_user_by_id(user_id: int, db_path: Path | str | None = None) -> dict[str,
             (user_id,),
         ).fetchone()
         return dict(row) if row else None
+
+
+def create_user_session(
+    user_id: int,
+    ttl_hours: int = 24,
+    db_path: Path | str | None = None,
+) -> str:
+    """Create a hashed API session token for a logged-in user."""
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    now = datetime.now(timezone.utc)
+    expires = now + timedelta(hours=ttl_hours)
+
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "DELETE FROM user_sessions WHERE user_id = ? AND expires_at < ?",
+            (user_id, now.isoformat()),
+        )
+        conn.execute(
+            """
+            INSERT INTO user_sessions (token_hash, user_id, created_at, expires_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (token_hash, user_id, now.isoformat(), expires.isoformat()),
+        )
+    return raw_token
+
+
+def get_user_by_session_token(
+    raw_token: str,
+    db_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Verify an API session Bearer token and return the safe user record if active."""
+    if not raw_token or len(raw_token) < 16:
+        return None
+    candidate_hash = hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
+    now_iso = utc_now_iso()
+
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT u.id, u.full_name, u.email, u.created_at, s.token_hash, s.expires_at
+            FROM user_sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token_hash = ?
+            """,
+            (candidate_hash,),
+        ).fetchone()
+        if not row:
+            return None
+        if not hmac.compare_digest(row["token_hash"], candidate_hash):
+            return None
+        if row["expires_at"] < now_iso:
+            conn.execute("DELETE FROM user_sessions WHERE token_hash = ?", (candidate_hash,))
+            return None
+
+    return {
+        "id": row["id"],
+        "full_name": row["full_name"],
+        "email": row["email"],
+        "created_at": row["created_at"],
+    }
+
+
+def revoke_user_session(raw_token: str, db_path: Path | str | None = None) -> None:
+    """Invalidate an API session token on logout."""
+    if not raw_token:
+        return
+    token_hash = hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
+    with get_connection(db_path) as conn:
+        conn.execute("DELETE FROM user_sessions WHERE token_hash = ?", (token_hash,))
 
 
 # ---------------------------------------------------------------------------
@@ -487,8 +599,8 @@ def insert_system_metric(
                 user_id,
                 device_id,
                 recorded_at,
-                float(metric["cpu_percent"]),
-                float(metric["ram_percent"]),
+                float(metric["cpu_percent"]) if metric.get("cpu_percent") is not None else 0.0,
+                float(metric["ram_percent"]) if metric.get("ram_percent") is not None else 0.0,
                 int(metric["ram_used_bytes"]),
                 int(metric["ram_total_bytes"]),
                 float(metric["disk_percent"]) if metric.get("disk_percent") is not None else None,
@@ -709,3 +821,221 @@ def cleanup_old_records(
             deleted[table] = cur.rowcount
 
     return deleted
+
+
+# ---------------------------------------------------------------------------
+# Remote agent registration, token hashing, and snapshot persistence
+# ---------------------------------------------------------------------------
+
+def _hash_agent_token(raw_token: str) -> str:
+    """Return a SHA-256 hex digest for a remote agent bearer token."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def create_remote_agent(
+    user_id: int,
+    agent_name: str,
+    db_path: Path | str | None = None,
+) -> tuple[int, str]:
+    """Create a remote agent token for the user; returns (agent_id, raw_token_once).
+
+    Only the SHA-256 hash and a short prefix are stored in SQLite.
+    """
+    clean_name = agent_name.strip()
+    if not clean_name:
+        raise ValueError("Agent name is required.")
+
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = _hash_agent_token(raw_token)
+    token_prefix = raw_token[:8]
+    now = utc_now_iso()
+
+    with get_connection(db_path) as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO remote_agents (
+                user_id, device_id, agent_name, token_hash, token_prefix,
+                last_seen_at, created_at, is_revoked
+            )
+            VALUES (?, NULL, ?, ?, ?, NULL, ?, 0)
+            """,
+            (user_id, clean_name, token_hash, token_prefix, now),
+        )
+        return int(cursor.lastrowid), raw_token
+
+
+def compute_agent_connection_status(
+    last_seen_at: str | None,
+    online_window_sec: int = REMOTE_AGENT_ONLINE_WINDOW_SEC,
+) -> str:
+    """Determine whether a remote agent is Online, Offline, or Never Connected."""
+    if not last_seen_at:
+        return "Never Connected"
+    try:
+        dt = datetime.fromisoformat(last_seen_at)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age_sec = (datetime.now(timezone.utc) - dt).total_seconds()
+        return "Online" if age_sec <= online_window_sec else "Offline"
+    except ValueError:
+        return "Offline"
+
+
+def list_remote_agents(
+    user_id: int,
+    include_revoked: bool = False,
+    db_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """List remote agents belonging to a user with live connection status."""
+    query = """
+        SELECT ra.id, ra.user_id, ra.device_id, ra.agent_name, ra.token_prefix,
+               ra.last_seen_at, ra.created_at, ra.is_revoked,
+               d.hostname, d.os_name, d.os_version
+        FROM remote_agents ra
+        LEFT JOIN devices d ON d.id = ra.device_id
+        WHERE ra.user_id = ?
+    """
+    if not include_revoked:
+        query += " AND ra.is_revoked = 0"
+    query += " ORDER BY ra.created_at DESC"
+
+    with get_connection(db_path) as conn:
+        rows = conn.execute(query, (user_id,)).fetchall()
+
+    agents: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["connection_status"] = compute_agent_connection_status(item.get("last_seen_at"))
+        agents.append(item)
+    return agents
+
+
+def revoke_remote_agent(
+    user_id: int,
+    agent_id: int,
+    db_path: Path | str | None = None,
+) -> bool:
+    """Revoke a remote agent token owned by the specified user."""
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            "UPDATE remote_agents SET is_revoked = 1 WHERE id = ? AND user_id = ?",
+            (agent_id, user_id),
+        )
+        return cur.rowcount > 0
+
+
+def touch_remote_agent_heartbeat(
+    agent_id: int,
+    user_id: int,
+    db_path: Path | str | None = None,
+) -> str:
+    """Update remote agent last_seen_at timestamp on heartbeat and return UTC ISO time."""
+    now = utc_now_iso()
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE remote_agents SET last_seen_at = ? WHERE id = ? AND user_id = ?",
+            (now, agent_id, user_id),
+        )
+    return now
+
+
+def authenticate_remote_agent_token(
+    raw_token: str,
+    db_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Authenticate an incoming Bearer token and return the matching active agent row."""
+    if not raw_token or len(raw_token) < 16:
+        return None
+    candidate_hash = _hash_agent_token(raw_token.strip())
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM remote_agents WHERE token_hash = ? AND is_revoked = 0",
+            (candidate_hash,),
+        ).fetchone()
+    if not row:
+        return None
+    if not hmac.compare_digest(row["token_hash"], candidate_hash):
+        return None
+    return dict(row)
+
+
+def save_remote_agent_snapshot(
+    agent_id: int,
+    user_id: int,
+    device_id: int,
+    device_info: dict[str, Any],
+    snapshot: dict[str, Any],
+    services: list[dict[str, Any]],
+    processes: dict[str, Any],
+    health: dict[str, Any],
+    db_path: Path | str | None = None,
+) -> None:
+    """Update remote agent heartbeat and persist its latest full snapshot JSON."""
+    now = utc_now_iso()
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE remote_agents SET device_id = ?, last_seen_at = ? WHERE id = ? AND user_id = ?",
+            (device_id, now, agent_id, user_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO remote_snapshots (
+                agent_id, user_id, device_id, device_info_json, snapshot_json,
+                services_json, processes_json, health_json, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (agent_id) DO UPDATE SET
+                device_id = excluded.device_id,
+                device_info_json = excluded.device_info_json,
+                snapshot_json = excluded.snapshot_json,
+                services_json = excluded.services_json,
+                processes_json = excluded.processes_json,
+                health_json = excluded.health_json,
+                updated_at = excluded.updated_at
+            """,
+            (
+                agent_id,
+                user_id,
+                device_id,
+                json.dumps(device_info),
+                json.dumps(snapshot),
+                json.dumps(services),
+                json.dumps(processes),
+                json.dumps(health),
+                now,
+            ),
+        )
+
+
+def get_remote_agent_snapshot(
+    user_id: int,
+    agent_id: int,
+    db_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Retrieve the latest stored snapshot for an authenticated user's remote agent."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT rs.*, ra.agent_name, ra.last_seen_at, ra.is_revoked
+            FROM remote_snapshots rs
+            JOIN remote_agents ra ON ra.id = rs.agent_id
+            WHERE rs.agent_id = ? AND rs.user_id = ? AND ra.is_revoked = 0
+            """,
+            (agent_id, user_id),
+        ).fetchone()
+    if not row:
+        return None
+    data = dict(row)
+    return {
+        "agent_id": data["agent_id"],
+        "agent_name": data["agent_name"],
+        "device_id": data["device_id"],
+        "last_seen_at": data["last_seen_at"],
+        "connection_status": compute_agent_connection_status(data.get("last_seen_at")),
+        "device_info": json.loads(data["device_info_json"]),
+        "snapshot": json.loads(data["snapshot_json"]),
+        "services": json.loads(data["services_json"]),
+        "processes": json.loads(data["processes_json"]),
+        "health": json.loads(data["health_json"]),
+        "updated_at": data["updated_at"],
+    }

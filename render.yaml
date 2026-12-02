@@ -1,0 +1,23 @@
+# Render Blueprint for SystemPulse FastAPI Backend
+# Note: Persistent disk (`disk:`) on Render requires a paid Starter web service plan.
+# Render's free web service filesystem is temporary and resets on restarts/redeploys.
+
+services:
+  - type: web
+    name: systempulse-backend
+    runtime: python
+    plan: starter
+    buildCommand: pip install --upgrade pip && pip install -r backend/requirements.txt
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: SYSTEMPULSE_DB_PATH
+        value: /var/data/systempulse.db
+      - key: RENDER_DISK_PATH
+        value: /var/data
+    disk:
+      name: systempulse-data
+      mountPath: /var/data
+      sizeGB: 1

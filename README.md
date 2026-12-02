@@ -58,7 +58,9 @@ SystemPulse brings supported system information into one clean browser dashboard
 ## Main Features
 
 - **User Registration & Login**: Account creation and authentication stored in SQLite using `hashlib.pbkdf2_hmac` (SHA-256) with unique random salts. Unauthenticated visitors cannot view monitoring pages or stored history.
-- **Automatic Host Device Detection**: Detects hostname, OS name and version, architecture, CPU model and core counts, physical RAM, boot time, uptime, OS username, admin/root privilege status, and hardware manufacturer/model where accessible.
+- **Automatic Host Device & Environment Detection**: Detects hostname, OS name and version, architecture, CPU model and core counts, physical RAM, boot time, uptime, OS username, admin/root privilege status, hardware manufacturer/model where accessible, and whether the host is a **Local Machine** or **Cloud Host**.
+- **Dual-Mode FastAPI Backend & Remote Agent**: Includes a FastAPI Backend (`backend/main.py`), authenticated dashboard client (`backend_client.py`), and lightweight outbound HTTPS agent (`agent/remote_agent.py`) so you can monitor your Ubuntu or Windows computers even when viewing the dashboard on Streamlit Community Cloud.
+- **Visible Monitoring Target Indicator**: Clearly distinguishes **`Local Machine`**, **`Connected Remote Device`**, and **`Cloud Host`** in the sidebar and dashboard header.
 - **CPU, RAM & Disk Monitoring**: Tracks live CPU %, per-core usage, Unix load average, RAM and swap usage, and all accessible relevant disk partitions (excluding pseudo-filesystems such as `tmpfs` and `squashfs`).
 - **Network Monitoring & Speed Calculation**: Displays total bytes sent/received, per-interface details, and calculated upload/download speeds from successive counter readings.
 - **Process Monitoring**: Lists top CPU-consuming and top RAM-consuming processes with PID, name, status, and resource usage (intentionally hiding command-line arguments).
@@ -80,7 +82,8 @@ Only technologies actually used in the codebase are listed below:
 | **Python 3** | Core programming language and standard libraries (`sqlite3`, `hashlib`, `hmac`, `subprocess`, `platform`, `socket`, `getpass`) |
 | **Streamlit** | Web UI framework, session state authentication (`st.session_state`), sidebar navigation, and timed fragment auto-refresh |
 | **psutil** | Cross-platform telemetry collector for CPU, RAM, swap, disk partitions, network counters, uptime, processes, and Windows services |
-| **SQLite** | Embedded file-based relational database (`data/systempulse.db`) for persistent users, device metadata, metrics, services, alerts, and settings |
+| **FastAPI & Uvicorn** | Authenticated Backend API (`backend/main.py`) for user sessions, device registration, telemetry ingestion, and remote retrieval |
+| **SQLite** | Embedded relational database (`data/systempulse.db`) for persistent users, sessions, devices, remote tokens, metrics, services, alerts, and settings |
 | **Pandas** | Tabular data formatting and CSV export generation |
 | **Plotly** | Interactive dark-themed time-series charts (with threshold lines) and bar charts |
 | **Pytest** | Automated unit and Streamlit UI integration tests (`tests/`) |
@@ -128,39 +131,55 @@ No static image screenshots are bundled in this repository yet. Once you run the
 ```text
 systempulse/
 ├── .streamlit/
-│   └── config.toml             # Localhost-safe server defaults & custom sidebar setting
+│   └── config.toml             # Headless server setting, theme & custom sidebar control
+├── agent/
+│   ├── __init__.py             # Remote agent package
+│   └── remote_agent.py         # Outbound HTTPS telemetry agent for Ubuntu & Windows
+├── backend/
+│   ├── __init__.py             # Backend package
+│   ├── db.py                   # Render-aware persistent DB path & ephemeral warning checks
+│   ├── main.py                 # FastAPI Backend API (auth, devices, heartbeat, metrics)
+│   ├── requirements.txt        # Standalone backend dependency list
+│   └── schemas.py              # Pydantic validation schemas
 ├── data/
 │   └── .gitkeep                # Holds runtime SQLite DB (ignored by .gitignore)
 ├── docs/
-│   ├── ARCHITECTURE.md         # System, auth, data-flow, and ER diagrams
+│   ├── ARCHITECTURE.md         # System, auth, remote-agent, data-flow, and ER diagrams
 │   ├── AWS_DEPLOYMENT.md       # Beginner AWS EC2 deployment guide
+│   ├── BACKEND_DEPLOYMENT.md   # Render FastAPI Backend + Streamlit Cloud connection guide
 │   ├── INTERVIEW_PREPARATION.md# Technical Q&A with Malayalam concept explanations
 │   └── PROJECT_EXPLANATION.md  # Plain-English walkthrough of every module
 ├── pages/
 │   ├── __init__.py             # Shared UI cards, status badges, and Plotly chart builders
 │   ├── alert_history.py        # Stored alert table, severity filter, and CSV export
-│   ├── dashboard.py            # Main system health overview
+│   ├── dashboard.py            # Main system health overview & target badge
 │   ├── processes.py            # Top CPU and RAM processes (cmdline omitted)
 │   ├── resource_monitoring.py  # Detailed live/historical charts and CSV downloads
 │   ├── services.py             # Read-only service status view
-│   ├── settings.py             # Thresholds, refresh interval, services, retention, CSVs
-│   ├── system_information.py   # Host hardware, OS, and privilege details
+│   ├── settings.py             # Thresholds, refresh, services, remote tokens, retention, CSVs
+│   ├── system_information.py   # Host hardware, OS, environment, and privilege details
 │   └── system_logs.py          # Safe read-only OS log viewer
 ├── tests/
-│   ├── test_app_e2e.py         # End-to-end Streamlit UI flow test
-│   ├── test_auth.py            # Hashing, validation, registration, and login tests
-│   ├── test_database.py        # SQLite persistence, user isolation, and cleanup tests
-│   └── test_monitor.py         # Metrics, network math, services, alerts, and CSV tests
+│   ├── test_app_e2e.py                 # End-to-end Streamlit UI flow test
+│   ├── test_auth.py                    # Hashing, validation, registration, and login tests
+│   ├── test_backend_api.py             # FastAPI /health, devices, heartbeat & metrics tests
+│   ├── test_cross_platform_and_remote.py # Cloud, Windows mock, permission & remote agent tests
+│   ├── test_database.py                # SQLite persistence, user isolation, and cleanup tests
+│   ├── test_dual_mode_backend.py       # FastAPI Backend + live Agent + Streamlit E2E tests
+│   └── test_monitor.py                 # Metrics, network math, services, alerts, and CSV tests
 ├── .env.example                # Optional environment variable overrides
 ├── .gitignore                  # Excludes .venv, .env, caches, logs, and SQLite DB files
 ├── LICENSE                     # MIT License
 ├── README.md                   # Main project documentation
+├── render.yaml                 # Render Blueprint for FastAPI Backend + persistent disk
 ├── alerts.py                   # Heuristic health score & alert state-change tracker
-├── app.py                      # Streamlit entrypoint and session/navigation controller
+├── app.py                      # Streamlit entrypoint (Local Mode & Backend API Mode)
 ├── auth.py                     # PBKDF2-HMAC password hashing & user authentication
-├── config.py                   # Default thresholds, paths, and OS service lists
+├── backend_client.py           # HTTPS client for Streamlit -> FastAPI Backend communication
+├── config.py                   # Default thresholds, paths, target labels, and OS services
 ├── database.py                 # Transactional SQLite schema & parameterized queries
-├── device_info.py              # Host OS, hardware, and admin/root detection
+├── device_info.py              # Host OS, hardware, environment, and admin/root detection
+├── ingestion_server.py         # Shared payload validation/ingestion helper
 ├── monitor.py                  # psutil collectors for CPU, RAM, Disk, Network, Processes
 ├── reports.py                  # Pandas CSV export functions
 ├── requirements.txt            # Python package dependencies
@@ -233,8 +252,9 @@ python -c "import database; database.init_db(); print('Database initialized.')"
 ### 7. Start the Streamlit Application
 
 ```bash
-streamlit run app.py
+streamlit run app.py --server.address 127.0.0.1
 ```
+*(Passing `--server.address 127.0.0.1` keeps local runs bound only to localhost. `.streamlit/config.toml` omits `server.address` so Streamlit Community Cloud can bind its own container port.)*
 
 ### 8. Open in Your Browser
 
@@ -329,17 +349,72 @@ http://127.0.0.1:8501
 - **Authentication Limitations**: Uses Streamlit `st.session_state`, which is appropriate for local learning and single-host admin tools—not public multi-tenant internet production apps (which require HTTPS, HTTP-only signed cookies/OAuth/SSO, CSRF protection, and login rate limiting).
 - **SQLite Protection**: All SQL queries use parameterized `?` placeholders; `data/*.db*` is excluded by `.gitignore`. Keep `data/systempulse.db` private on disk (`chmod 600 data/systempulse.db`).
 - **Secrets Management**: No passwords, API keys, or credentials are hardcoded. Optional overrides live in `.env` (gitignored), with `.env.example` documenting safe defaults.
-- **Network Exposure**: `.streamlit/config.toml` binds to `127.0.0.1` by default so the dashboard is not exposed to the public internet automatically.
+- **Network Exposure**: Run local and EC2 instances with `--server.address 127.0.0.1` so the dashboard is not exposed to the public internet without TLS and reverse-proxy hardening.
+- **Remote Agent Tokens**: Raw agent tokens are displayed once at creation and stored as SHA-256 hashes in SQLite (`remote_agents.token_hash`). `agent/remote_agent.py` refuses unencrypted `http://` endpoints except `localhost` / `127.0.0.1`.
 - **Monitoring Permissions**: SystemPulse runs read-only checks (`systemctl show`, `journalctl`, `psutil`) and never runs commands to modify or restart services, nor does it expose process command-line arguments (`cmdline`).
+
+---
+
+## Dual-Mode Deployment & Remote Monitoring
+
+### 1. Streamlit Community Cloud Deployment (Dashboard UI)
+
+1. Push your repository to GitHub (`app.py`, `requirements.txt`; no `packages.txt` is needed).
+2. Sign in to [share.streamlit.io](https://share.streamlit.io/) and click **Create app**.
+3. Select repository `Johnwickx812/systempulse-system-monitor`, branch `main`, and main file path `app.py`.
+4. **For Mode 2 (Remote Monitoring)**, open **App Settings → Secrets** on Streamlit Cloud and add your HTTPS FastAPI Backend URL:
+   ```toml
+   SYSTEMPULSE_BACKEND_URL = "https://api.your-systempulse-backend.example.com"
+   ```
+5. Click **Deploy**.
+
+**How Modes 2 & 3 behave on Streamlit Community Cloud:**
+- **With a connected remote device (Mode 2)**: Select any registered machine in the sidebar to view **`Connected Remote Device`** metrics, historical charts, alerts, and CSV exports fetched over HTTPS from your FastAPI Backend.
+- **Without a connected remote device (Mode 3)**: SystemPulse displays the Streamlit Cloud Linux container's actual metrics clearly labeled **`Cloud Host`**—never pretending to be your laptop. Local container SQLite storage is ephemeral.
+
+### 2. Backend Hosting (FastAPI API + Persistent Storage)
+
+See the full step-by-step guide in [docs/BACKEND_DEPLOYMENT.md](docs/BACKEND_DEPLOYMENT.md) and [render.yaml](render.yaml).
+
+Run the FastAPI Backend (`backend/main.py`) on a host that provides **HTTPS** and **persistent storage** (never rely on Render's temporary free filesystem for permanent SQLite persistence):
+
+```bash
+# Install backend dependencies (or full requirements.txt)
+pip install -r backend/requirements.txt
+
+# Run locally or behind an HTTPS reverse proxy (Nginx / Caddy / Cloud Load Balancer)
+uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
+
+**Infrastructure & Cost Considerations:**
+- **Streamlit Community Cloud (Dashboard)**: **$0/month** (Free tier).
+- **AWS EC2 (`t2.micro` / `t3.micro` Ubuntu + Nginx + Let's Encrypt HTTPS)**: **$0/month** during the 12-month AWS Free Tier, then **~$8–10/month** (persistent EBS volume included).
+- **PaaS Backend Hosting (Render / Railway / Fly.io)**: Free hobby tiers exist with sleep/ephemeral limits; always-on persistent disk typically costs **~$5–10/month**.
+
+### 3. Local Monitoring Agent (On Your Ubuntu or Windows PC)
+
+1. Log in to the Dashboard and open **Settings → Remote Monitoring Agents**.
+2. Create an agent name (for example, `Dipin Ubuntu Laptop` or `Office Windows PC`) and copy the one-time Bearer token.
+3. Run the agent on that computer:
+   ```bash
+   # Linux / macOS
+   python3 agent/remote_agent.py --server https://api.your-systempulse-backend.example.com --token <YOUR_TOKEN>
+
+   # Windows (PowerShell)
+   python agent\remote_agent.py --server https://api.your-systempulse-backend.example.com --token <YOUR_TOKEN>
+   ```
+4. The agent enforces `https://` for all remote hosts (`http://` is permitted only for `127.0.0.1` / `localhost` testing) and sends metrics every 15 seconds.
 
 ---
 
 ## Limitations
 
-- **Monitors the Host Running Python**: SystemPulse monitors the machine running the Python/Streamlit server—not the remote browser user's laptop. When deployed on an AWS EC2 instance, it monitors that EC2 instance.
+- **Local Mode vs Cloud Host vs Connected Remote Device**: When viewing **This Host**, SystemPulse monitors the machine running Streamlit (`Local Machine` locally, or `Cloud Host` on Streamlit Cloud). To monitor your personal Ubuntu/Windows computer from Streamlit Cloud, connect it via the FastAPI Backend + `agent/remote_agent.py` (**`Connected Remote Device`**).
+- **Backend Hosting Required for Remote Mode**: Streamlit Community Cloud itself does not accept incoming REST API requests or guarantee persistent local disk, so Mode 2 requires hosting `backend/main.py` on a server/PaaS with HTTPS and persistent storage.
+- **SQLite Concurrency**: SQLite (`WAL` mode) works reliably for single-user / small-team deployments on one backend server; multi-instance backend scaling would require PostgreSQL in the future.
 - **Mobile Browser Viewing Only**: The responsive layout works on mobile browsers for viewing the dashboard, but does **not** monitor a smartphone's internal Android or iOS hardware.
 - **OS Permission Dependencies**: Some Linux hardware DMI files or `journalctl` logs require appropriate group permissions (`systemd-journal` / `adm`).
-- **Environment Verification Scope**: Core logic and Streamlit UI flows were tested on Ubuntu Linux. Windows CIM/service/Event Log functions and AWS EC2 deployment steps are written using standard APIs and verified Ubuntu commands, and should be validated live when running on Windows or EC2.
+- **Environment Verification Scope**: Core logic, local Ubuntu execution, mocked Windows/cloud/permission paths, FastAPI Backend API (`TestClient`), and a live end-to-end `uvicorn` + `agent/remote_agent.py` + Streamlit `AppTest` flow were executed and passed on Ubuntu Linux (`28/28` tests). Live deployment on physical Windows 10/11 hardware, Streamlit Community Cloud, and a public HTTPS domain was not executed in this workspace.
 
 ---
 
@@ -347,8 +422,7 @@ http://127.0.0.1:8501
 
 The following features are **not implemented yet** and are planned for future iterations:
 
-- Monitoring multiple remote Linux/Windows servers from one dashboard
-- Lightweight remote collector agents (or SSH/API polling)
+- Managed cloud database backend (PostgreSQL / Supabase) so Streamlit Community Cloud can read persistent remote-agent telemetry without self-hosting `app.py`
 - Email, Slack, and Discord alert notifications
 - Stronger production authentication (OAuth2 / reverse-proxy SSO / rate limiting)
 - Integration with Prometheus exporters and Grafana dashboards
@@ -384,6 +458,7 @@ Building and reviewing this project demonstrates practical hands-on skills in:
 - [Project Explanation (Beginner Walkthrough)](docs/PROJECT_EXPLANATION.md)
 - [System Architecture & Diagrams](docs/ARCHITECTURE.md)
 - [AWS EC2 Deployment Guide](docs/AWS_DEPLOYMENT.md)
+- [Backend Deployment Guide (Render + FastAPI)](docs/BACKEND_DEPLOYMENT.md)
 - [Interview Preparation (English + Malayalam)](docs/INTERVIEW_PREPARATION.md)
 
 ---

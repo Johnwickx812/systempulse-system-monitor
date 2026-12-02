@@ -1,7 +1,8 @@
 """Real-time system resource and process monitoring using psutil.
 
 Collects CPU, RAM, swap, disk partitions, network counters/speeds, uptime,
-and top CPU/RAM processes without exposing sensitive command-line arguments.
+and top CPU/RAM processes safely across Linux, Windows, and cloud containers
+without exposing sensitive command-line arguments.
 """
 
 from __future__ import annotations
@@ -51,17 +52,28 @@ def evaluate_threshold_status(
 
 def collect_cpu_metrics(warning_threshold: float = 80.0, critical_threshold: float = 95.0) -> dict[str, Any]:
     """Collect current CPU utilization, core counts, frequency, and load average."""
-    usage_percent = float(psutil.cpu_percent(interval=0.2))
-    per_core = [float(x) for x in psutil.cpu_percent(interval=None, percpu=True)]
-    logical_cores = psutil.cpu_count(logical=True) or 0
-    physical_cores = psutil.cpu_count(logical=False) or 0
+    usage_percent: float | None = None
+    per_core: list[float] = []
+    try:
+        usage_percent = round(float(psutil.cpu_percent(interval=0.2)), 1)
+        per_core = [round(float(x), 1) for x in psutil.cpu_percent(interval=None, percpu=True)]
+    except (OSError, RuntimeError):
+        usage_percent = None
+        per_core = []
+
+    try:
+        logical_cores = psutil.cpu_count(logical=True) or 0
+        physical_cores = psutil.cpu_count(logical=False) or 0
+    except OSError:
+        logical_cores = 0
+        physical_cores = 0
 
     freq_mhz: float | None = None
     try:
         freq = psutil.cpu_freq()
         if freq and freq.current:
             freq_mhz = round(float(freq.current), 1)
-    except (NotImplementedError, OSError):
+    except (NotImplementedError, OSError, RuntimeError):
         freq_mhz = None
 
     load_avg: tuple[float, float, float] | None = None
@@ -73,8 +85,8 @@ def collect_cpu_metrics(warning_threshold: float = 80.0, critical_threshold: flo
             load_avg = None
 
     return {
-        "usage_percent": round(usage_percent, 1),
-        "per_core_percent": [round(x, 1) for x in per_core],
+        "usage_percent": usage_percent,
+        "per_core_percent": per_core,
         "logical_cores": logical_cores,
         "physical_cores": physical_cores,
         "freq_mhz": freq_mhz,
@@ -85,29 +97,54 @@ def collect_cpu_metrics(warning_threshold: float = 80.0, critical_threshold: flo
 
 def collect_ram_metrics(warning_threshold: float = 80.0, critical_threshold: float = 95.0) -> dict[str, Any]:
     """Collect physical memory and swap usage metrics."""
-    vm = psutil.virtual_memory()
-    swap = psutil.swap_memory()
-    percent = round(float(vm.percent), 1)
+    try:
+        vm = psutil.virtual_memory()
+        total_bytes = int(vm.total)
+        available_bytes = int(vm.available)
+        used_bytes = int(vm.used)
+        percent: float | None = round(float(vm.percent), 1)
+    except (OSError, RuntimeError):
+        total_bytes = 0
+        available_bytes = 0
+        used_bytes = 0
+        percent = None
+
+    swap_total = 0
+    swap_used = 0
+    swap_percent: float | None = None
+    swap_available = False
+    try:
+        swap = psutil.swap_memory()
+        swap_total = int(swap.total)
+        swap_used = int(swap.used)
+        swap_percent = round(float(swap.percent), 1)
+        swap_available = True
+    except (OSError, RuntimeError):
+        swap_available = False
 
     return {
-        "total_bytes": int(vm.total),
-        "available_bytes": int(vm.available),
-        "used_bytes": int(vm.used),
+        "total_bytes": total_bytes,
+        "available_bytes": available_bytes,
+        "used_bytes": used_bytes,
         "percent": percent,
-        "total_formatted": format_bytes(vm.total),
-        "available_formatted": format_bytes(vm.available),
-        "used_formatted": format_bytes(vm.used),
-        "swap_total_bytes": int(swap.total),
-        "swap_used_bytes": int(swap.used),
-        "swap_percent": round(float(swap.percent), 1),
+        "total_formatted": format_bytes(total_bytes) if percent is not None else "Not available",
+        "available_formatted": format_bytes(available_bytes) if percent is not None else "Not available",
+        "used_formatted": format_bytes(used_bytes) if percent is not None else "Not available",
+        "swap_total_bytes": swap_total,
+        "swap_used_bytes": swap_used,
+        "swap_percent": swap_percent,
+        "swap_available": swap_available,
         "status": evaluate_threshold_status(percent, warning_threshold, critical_threshold),
     }
 
 
 def _is_relevant_partition(part: Any) -> bool:
-    """Filter out pseudo-filesystems and snap loop mounts while keeping real disks."""
+    """Filter out pseudo-filesystems, optical drives, and snap loop mounts."""
     fstype = (part.fstype or "").lower()
+    opts = (getattr(part, "opts", "") or "").lower()
     if fstype in IGNORED_FS_TYPES:
+        return False
+    if "cdrom" in opts:
         return False
     if part.mountpoint.startswith("/snap/") or part.mountpoint.startswith("/run/"):
         return False
@@ -118,7 +155,11 @@ def _is_relevant_partition(part: Any) -> bool:
 
 def collect_disk_metrics(warning_threshold: float = 80.0, critical_threshold: float = 95.0) -> dict[str, Any]:
     """Collect capacity and usage for all accessible relevant disk partitions."""
-    all_parts = psutil.disk_partitions(all=False)
+    try:
+        all_parts = psutil.disk_partitions(all=False)
+    except (OSError, RuntimeError):
+        all_parts = []
+
     relevant_parts = [p for p in all_parts if _is_relevant_partition(p)]
     if not relevant_parts:
         relevant_parts = all_parts
@@ -220,11 +261,31 @@ def calculate_network_speeds(
 
 def collect_network_metrics(previous_reading: dict[str, Any] | None = None) -> dict[str, Any]:
     """Collect network totals, calculated speeds, and interface information."""
-    counters = psutil.net_io_counters()
     now_ts = time.monotonic()
+    counters = None
+    try:
+        counters = psutil.net_io_counters()
+    except (OSError, RuntimeError):
+        counters = None
 
-    bytes_sent = int(counters.bytes_sent) if counters else 0
-    bytes_recv = int(counters.bytes_recv) if counters else 0
+    if counters is None:
+        return {
+            "available": False,
+            "bytes_sent": 0,
+            "bytes_recv": 0,
+            "bytes_sent_formatted": "Not available",
+            "bytes_recv_formatted": "Not available",
+            "upload_bps": 0.0,
+            "download_bps": 0.0,
+            "upload_formatted": "Not available",
+            "download_formatted": "Not available",
+            "speed_ready": False,
+            "reading_marker": None,
+            "interfaces": [],
+        }
+
+    bytes_sent = int(counters.bytes_sent)
+    bytes_recv = int(counters.bytes_recv)
 
     upload_bps, download_bps, speed_ready = calculate_network_speeds(
         current_bytes_sent=bytes_sent,
@@ -262,10 +323,11 @@ def collect_network_metrics(previous_reading: dict[str, Any] | None = None) -> d
                     "bytes_recv": format_bytes(nic_io.bytes_recv) if nic_io else "0 B",
                 }
             )
-    except OSError:
+    except (OSError, RuntimeError):
         interfaces = []
 
     return {
+        "available": True,
         "bytes_sent": bytes_sent,
         "bytes_recv": bytes_recv,
         "bytes_sent_formatted": format_bytes(bytes_sent),
@@ -285,38 +347,42 @@ def collect_network_metrics(previous_reading: dict[str, Any] | None = None) -> d
 
 
 def collect_uptime_metrics() -> dict[str, Any]:
-    """Collect host boot time and uptime."""
-    boot_ts = psutil.boot_time()
-    boot_dt_utc = datetime.fromtimestamp(boot_ts, tz=timezone.utc)
-    uptime_seconds = max(0, int(datetime.now(timezone.utc).timestamp() - boot_ts))
-    return {
-        "boot_time_utc": boot_dt_utc.isoformat(),
-        "boot_time_local": boot_dt_utc.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
-        "uptime_seconds": uptime_seconds,
-        "uptime_formatted": format_uptime(uptime_seconds),
-    }
+    """Collect host boot time and uptime safely."""
+    try:
+        boot_ts = psutil.boot_time()
+        boot_dt_utc = datetime.fromtimestamp(boot_ts, tz=timezone.utc)
+        uptime_seconds = max(0, int(datetime.now(timezone.utc).timestamp() - boot_ts))
+        return {
+            "boot_time_utc": boot_dt_utc.isoformat(),
+            "boot_time_local": boot_dt_utc.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
+            "uptime_seconds": uptime_seconds,
+            "uptime_formatted": format_uptime(uptime_seconds),
+        }
+    except (OSError, RuntimeError, OverflowError, ValueError):
+        return {
+            "boot_time_utc": None,
+            "boot_time_local": "Not available",
+            "uptime_seconds": None,
+            "uptime_formatted": "Not available",
+        }
 
 
 def collect_top_processes(limit: int = 10) -> dict[str, Any]:
-    """Collect top CPU and RAM consuming processes without exposing cmdline arguments.
-
-    Note: psutil computes process cpu_percent relative to the last call on each PID.
-    On the very first invocation in a Python session, we prime process CPU counters
-    and wait briefly (0.15s) so real non-zero CPU values are available immediately.
-    """
+    """Collect top CPU and RAM consuming processes without exposing cmdline arguments."""
     attrs = ["pid", "name", "cpu_percent", "memory_percent", "memory_info", "status"]
     processes: list[dict[str, Any]] = []
 
-    # Prime any newly seen processes if needed
     primed = []
-    for proc in psutil.process_iter(attrs):
-        try:
-            info = proc.info
-            primed.append((proc, info))
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-            continue
+    try:
+        for proc in psutil.process_iter(attrs):
+            try:
+                info = proc.info
+                primed.append((proc, info))
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+    except (OSError, RuntimeError):
+        return {"total_count": 0, "top_cpu": [], "top_ram": [], "error": "Process listing restricted in this environment."}
 
-    # If all cpu_percent values are 0.0 (first sample), take a quick second sample
     if primed and all((info.get("cpu_percent") or 0.0) == 0.0 for _, info in primed):
         time.sleep(0.15)
         refreshed = []

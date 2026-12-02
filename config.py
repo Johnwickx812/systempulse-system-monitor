@@ -1,12 +1,13 @@
 """Configuration settings and constants for SystemPulse.
 
 This module centralizes file paths, default alert thresholds, refresh rates,
-retention policies, and platform-specific default service lists.
+retention policies, monitoring target labels, and platform-specific defaults.
 """
 
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 
 # Base directory of the SystemPulse project
@@ -41,13 +42,62 @@ _load_env_file(BASE_DIR / ".env")
 APP_NAME = "SystemPulse"
 APP_SUBTITLE = "Cross-Platform System Health Monitoring Dashboard"
 
+# Monitoring target labels
+TARGET_LOCAL = "Local Machine"
+TARGET_CLOUD = "Cloud Host"
+TARGET_REMOTE = "Connected Remote Device"
+
+# Remote agent online freshness window in seconds
+REMOTE_AGENT_ONLINE_WINDOW_SEC = 120
+
+
+def get_backend_url() -> str | None:
+    """Return configured FastAPI backend base URL from env or Streamlit secrets, if any."""
+    env_url = os.environ.get("SYSTEMPULSE_BACKEND_URL", "").strip()
+    if env_url:
+        return env_url.rstrip("/")
+    try:
+        import streamlit as st
+
+        secret_url = str(st.secrets.get("SYSTEMPULSE_BACKEND_URL", "")).strip()
+        if secret_url:
+            return secret_url.rstrip("/")
+    except Exception:
+        # Streamlit secrets may not exist in CLI/agent/test contexts
+        pass
+    return None
+
+
+def _is_dir_writable(directory: Path) -> bool:
+    """Return True if a directory exists (or can be created) and accepts writes."""
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        probe = directory / ".write_test.tmp"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
 def get_db_path() -> Path:
-    """Resolve the SQLite database path dynamically from environment or default."""
-    env_db_path = os.environ.get("SYSTEMPULSE_DB_PATH", "data/systempulse.db")
-    path = Path(env_db_path)
-    if not path.is_absolute():
-        path = BASE_DIR / path
-    return path
+    """Resolve the SQLite database path across local, EC2, and cloud environments.
+
+    Priority:
+      1. SYSTEMPULSE_DB_PATH environment variable
+      2. Default local data/systempulse.db (if writable)
+      3. OS temp directory fallback when deployed on read-only app mounts
+    """
+    env_db_path = os.environ.get("SYSTEMPULSE_DB_PATH")
+    if env_db_path:
+        path = Path(env_db_path)
+        return path if path.is_absolute() else (BASE_DIR / path)
+
+    default_path = BASE_DIR / "data" / "systempulse.db"
+    if _is_dir_writable(default_path.parent):
+        return default_path
+
+    return Path(tempfile.gettempdir()) / "systempulse" / "systempulse.db"
 
 
 # Default DB path resolved at import time (use get_db_path() for dynamic overrides)

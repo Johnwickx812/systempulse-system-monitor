@@ -9,9 +9,11 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from alerts import HEALTH_SCORING_DOCUMENTATION
-from database import format_utc_to_local, get_alert_history, get_metrics_history
+from database import format_utc_to_local
 from pages import (
     build_usage_line_chart,
+    fetch_context_alerts,
+    fetch_context_metrics,
     render_metric_card,
     render_status_badge,
     show_dataframe,
@@ -29,11 +31,19 @@ def render(context: dict[str, Any]) -> None:
     health = context["health"]
     config = context["config"]
 
-    # Top header summary
+    # Top header summary with visible Monitoring Target Indicator
+    target_type = context["target_type"]
+    env_info = device_info.get("environment") or {}
+    env_label = env_info.get("environment_label", target_type)
+
     col_info, col_status = st.columns([3, 1.3])
     with col_info:
-        st.subheader(f"{device_info['hostname']}")
+        st.markdown(
+            f"### {device_info['hostname']} &nbsp; {render_status_badge(target_type)}",
+            unsafe_allow_html=True,
+        )
         st.caption(
+            f"Target Environment: **{env_label}** | "
             f"OS: **{device_info['os_version']}** | "
             f"Last updated: **{format_utc_to_local(snapshot['recorded_at'])}**"
         )
@@ -49,6 +59,16 @@ def render(context: dict[str, Any]) -> None:
             unsafe_allow_html=True,
         )
 
+    if context.get("is_remote"):
+        conn_stat = context.get("remote_connection_status", "Offline")
+        st.info(
+            f"Viewing **Connected Remote Device** (`{context.get('remote_agent_name')}`) — "
+            f"Connection status: **{conn_stat}** "
+            f"(last heartbeat: {format_utc_to_local(context.get('remote_last_seen_at'))})."
+        )
+    elif env_info.get("is_cloud"):
+        st.info(env_info.get("explanation", "Monitoring the cloud host running SystemPulse."))
+
     if health["reasons"]:
         st.warning("Attention needed: " + " • ".join(health["reasons"]))
 
@@ -60,21 +80,23 @@ def render(context: dict[str, Any]) -> None:
 
     c1, c2, c3, c4 = st.columns(4)
     with c1:
+        cpu_val = f"{cpu['usage_percent']:.1f}%" if cpu.get("usage_percent") is not None else "Not available"
         render_metric_card(
             "CPU Usage",
-            f"{cpu['usage_percent']:.1f}%",
-            f"{cpu['logical_cores']} logical cores ({cpu['physical_cores']} physical)",
+            cpu_val,
+            f"{cpu.get('logical_cores', 0)} logical cores ({cpu.get('physical_cores', 0)} physical)",
             status=cpu["status"],
         )
     with c2:
+        ram_val = f"{ram['percent']:.1f}%" if ram.get("percent") is not None else "Not available"
         render_metric_card(
             "RAM Usage",
-            f"{ram['percent']:.1f}%",
+            ram_val,
             f"{ram['used_formatted']} / {ram['total_formatted']}",
             status=ram["status"],
         )
     with c3:
-        disk_pct = f"{disk['max_percent']:.1f}%" if disk["max_percent"] is not None else "N/A"
+        disk_pct = f"{disk['max_percent']:.1f}%" if disk.get("max_percent") is not None else "Not available"
         render_metric_card(
             "Disk Usage (Max)",
             disk_pct,
@@ -82,19 +104,24 @@ def render(context: dict[str, Any]) -> None:
             status=disk["status"],
         )
     with c4:
-        speed_line = (
-            f"↓ {net['download_formatted']} | ↑ {net['upload_formatted']}"
-            if net["speed_ready"]
-            else "Capturing baseline speed..."
-        )
+        if net.get("available") is False:
+            speed_line = "Not available"
+            net_sub = "Network counters restricted in this environment"
+        else:
+            speed_line = (
+                f"↓ {net['download_formatted']} | ↑ {net['upload_formatted']}"
+                if net["speed_ready"]
+                else "Capturing baseline speed..."
+            )
+            net_sub = f"Total: ↓ {net['bytes_recv_formatted']} / ↑ {net['bytes_sent_formatted']}"
         render_metric_card(
             "Network Activity",
             speed_line,
-            f"Total: ↓ {net['bytes_recv_formatted']} / ↑ {net['bytes_sent_formatted']}",
+            net_sub,
         )
 
     # Historical CPU and RAM charts
-    history = get_metrics_history(user["id"], device_id=device_id, hours=24, limit=300)
+    history = fetch_context_metrics(context, hours=24, limit=300)
 
     chart_col1, chart_col2 = st.columns(2)
     with chart_col1:
@@ -239,7 +266,7 @@ def render(context: dict[str, Any]) -> None:
 
     with bot_col2:
         st.markdown("#### Recent Alerts")
-        recent_alerts = get_alert_history(user["id"], device_id=device_id, limit=8)
+        recent_alerts = fetch_context_alerts(context, limit=8)
         if recent_alerts:
             alert_df = pd.DataFrame(
                 [
