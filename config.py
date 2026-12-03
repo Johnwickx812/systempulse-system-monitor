@@ -7,6 +7,7 @@ retention policies, monitoring target labels, and platform-specific defaults.
 from __future__ import annotations
 
 import os
+import platform
 import tempfile
 import urllib.parse
 from pathlib import Path
@@ -226,6 +227,13 @@ _default_windows_svcs = os.environ.get(
     "SYSTEMPULSE_WINDOWS_SERVICES", "W32Time,Dnscache,Spooler,WinDefend"
 )
 DEFAULT_WINDOWS_SERVICES = [s.strip() for s in _default_windows_svcs.split(",") if s.strip()]
+
+
+def default_services_for_os() -> list[str]:
+    """Return the default service list matching the current operating system."""
+    if platform.system().lower() == "windows":
+        return list(DEFAULT_WINDOWS_SERVICES)
+    return list(DEFAULT_LINUX_SERVICES)
 
 # Password hashing parameters (Python standard library hashlib.pbkdf2_hmac)
 PBKDF2_ALGORITHM = "sha256"

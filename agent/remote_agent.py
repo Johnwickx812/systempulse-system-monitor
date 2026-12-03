@@ -31,13 +31,63 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from backend_client import BackendAPIError, BackendClient  # noqa: E402
-from config import DEFAULT_THRESHOLDS  # noqa: E402
-from database import default_services_for_os  # noqa: E402
+from config import DEFAULT_THRESHOLDS, default_services_for_os  # noqa: E402
 from device_info import collect_device_info  # noqa: E402
 from monitor import collect_system_snapshot, collect_top_processes  # noqa: E402
 from services import check_services  # noqa: E402
 
 DEFAULT_BACKEND_URL = "https://systempulse-system-monitor.onrender.com"
+TRANSIENT_HTTP_CODES = {429, 502, 503, 504}
+
+
+def _retry_backoff() -> float:
+    raw = os.environ.get("SYSTEMPULSE_HTTP_RETRY_BACKOFF", "2.0")
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 2.0
+
+
+def _call_with_retry(
+    operation,
+    *,
+    retries: int = 3,
+    backoff_seconds: float | None = None,
+):
+    """Retry transient network/Render cold-start errors without retrying 4xx auth failures."""
+    attempts = max(1, retries)
+    delay_base = _retry_backoff() if backoff_seconds is None else max(0.0, backoff_seconds)
+    for attempt in range(1, attempts + 1):
+        try:
+            return operation()
+        except BackendAPIError as exc:
+            is_transient = exc.status_code is None or exc.status_code in TRANSIENT_HTTP_CODES
+            if not is_transient or attempt == attempts:
+                raise
+        except urllib.error.HTTPError as exc:
+            if exc.code not in TRANSIENT_HTTP_CODES or attempt == attempts:
+                raise
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt == attempts:
+                raise
+        if delay_base > 0:
+            time.sleep(delay_base * attempt)
+
+
+def _login_with_retry(client: BackendClient, email: str, password: str) -> tuple[str, dict[str, Any]]:
+    """Log in via BackendClient._request so transient 502/503/timeouts retry cleanly on Render wakeups."""
+    res = _call_with_retry(
+        lambda: client._request(
+            "POST",
+            "/api/v1/auth/login",
+            payload={"email": email.strip(), "password": password},
+        )
+    )
+    access_token = res.get("access_token")
+    user = res.get("user")
+    if not access_token or not isinstance(user, dict):
+        raise RuntimeError("Authentication failed: Invalid login response from backend.")
+    return str(access_token), user
 
 
 def get_default_config_path() -> Path:
@@ -124,16 +174,19 @@ def register_agent_automatically(
     final_name = (agent_name or f"{hostname} ({platform.system()})").strip()
     fingerprint = compute_machine_fingerprint()
 
-    client = BackendClient(clean_url, timeout=30)
-    ok, msg, access_token, user = client.login(email.strip(), password)
-    if not ok or not access_token or user is None:
-        raise RuntimeError(f"Authentication failed: {msg}")
+    client = BackendClient(clean_url, timeout=45)
+    try:
+        access_token, user = _login_with_retry(client, email, password)
+    except BackendAPIError as exc:
+        raise RuntimeError(f"Authentication failed: {exc}") from exc
 
     try:
-        agent_id, device_token = client.create_agent(
-            access_token,
-            agent_name=final_name,
-            machine_fingerprint=fingerprint,
+        agent_id, device_token = _call_with_retry(
+            lambda: client.create_agent(
+                access_token,
+                agent_name=final_name,
+                machine_fingerprint=fingerprint,
+            )
         )
     finally:
         # Immediately revoke the short-lived user session so only the scoped device token stays on disk
@@ -162,13 +215,14 @@ def rotate_saved_agent_credential(
     if not existing or not existing.get("agent_id"):
         raise RuntimeError("No registered agent credentials found locally. Run --register first.")
 
-    client = BackendClient(existing["server_url"], timeout=30)
-    ok, msg, access_token, _ = client.login(email.strip(), password)
-    if not ok or not access_token:
-        raise RuntimeError(f"Authentication failed: {msg}")
+    client = BackendClient(existing["server_url"], timeout=45)
+    try:
+        access_token, _ = _login_with_retry(client, email, password)
+    except BackendAPIError as exc:
+        raise RuntimeError(f"Authentication failed: {exc}") from exc
 
     try:
-        new_token = client.rotate_agent(access_token, int(existing["agent_id"]))
+        new_token = _call_with_retry(lambda: client.rotate_agent(access_token, int(existing["agent_id"])))
     finally:
         client.logout(access_token)
 
@@ -201,44 +255,51 @@ def build_agent_payload(
     return payload, next_marker
 
 
-def send_heartbeat(server_url: str, token: str, timeout: int = 15) -> dict[str, Any]:
+def send_heartbeat(server_url: str, token: str, timeout: int = 30) -> dict[str, Any]:
     """Send a lightweight heartbeat to update the device's Online status."""
     base_url = validate_ingest_url(server_url)
     endpoint = f"{base_url}/api/devices/heartbeat"
-    request = urllib.request.Request(
-        endpoint,
-        data=b"{}",
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token.strip()}",
-            "User-Agent": "SystemPulse-Agent/1.1",
-        },
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        body = response.read().decode("utf-8")
-        return json.loads(body)
+
+    def _post() -> dict[str, Any]:
+        request = urllib.request.Request(
+            endpoint,
+            data=b"{}",
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token.strip()}",
+                "User-Agent": "SystemPulse-Agent/1.1",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read().decode("utf-8")
+            return json.loads(body)
+
+    return _call_with_retry(_post)
 
 
-def send_payload(server_url: str, token: str, payload: dict[str, Any], timeout: int = 15) -> dict[str, Any]:
+def send_payload(server_url: str, token: str, payload: dict[str, Any], timeout: int = 30) -> dict[str, Any]:
     """Send telemetry JSON to the authenticated backend metrics endpoint."""
     base_url = validate_ingest_url(server_url)
     endpoint = f"{base_url}/api/metrics"
     data = json.dumps(payload).encode("utf-8")
 
-    request = urllib.request.Request(
-        endpoint,
-        data=data,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token.strip()}",
-            "User-Agent": "SystemPulse-Agent/1.1",
-        },
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        body = response.read().decode("utf-8")
-        return json.loads(body)
+    def _post() -> dict[str, Any]:
+        request = urllib.request.Request(
+            endpoint,
+            data=data,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token.strip()}",
+                "User-Agent": "SystemPulse-Agent/1.1",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read().decode("utf-8")
+            return json.loads(body)
+
+    return _call_with_retry(_post)
 
 
 def _prompt_credentials() -> tuple[str, str]:

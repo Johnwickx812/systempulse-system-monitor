@@ -475,6 +475,7 @@ Building and reviewing this project demonstrates practical hands-on skills in:
 - [System Architecture & Diagrams](docs/ARCHITECTURE.md)
 - [AWS EC2 Deployment Guide](docs/AWS_DEPLOYMENT.md)
 - [Backend Deployment Guide (Render + FastAPI)](docs/BACKEND_DEPLOYMENT.md)
+- [Linux Monitoring Agent Guide](docs/LINUX_AGENT.md)
 - [Database Persistence & Safe Migration Guide](docs/DATABASE_PERSISTENCE.md)
 - [Interview Preparation (English + Malayalam)](docs/INTERVIEW_PREPARATION.md)
 

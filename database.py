@@ -29,6 +29,7 @@ from config import (
     DEFAULT_THRESHOLDS,
     DEFAULT_WINDOWS_SERVICES,
     REMOTE_AGENT_ONLINE_WINDOW_SEC,
+    default_services_for_os,
     get_database_url,
 )
 from db_schema import (
@@ -67,13 +68,6 @@ def format_utc_to_local(utc_iso: str | None) -> str:
         return local_dt.strftime("%Y-%m-%d %H:%M:%S %Z")
     except ValueError:
         return utc_iso
-
-
-def default_services_for_os() -> list[str]:
-    """Return the default service list matching the current operating system."""
-    if platform.system().lower() == "windows":
-        return list(DEFAULT_WINDOWS_SERVICES)
-    return list(DEFAULT_LINUX_SERVICES)
 
 
 def _sqlite_path_from_url(url: str) -> Path | None:

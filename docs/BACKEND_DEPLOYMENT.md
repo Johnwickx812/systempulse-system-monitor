@@ -96,8 +96,9 @@ You do **not** need to generate or copy-paste device tokens manually.
 4. Every time you log into Streamlit Community Cloud, your registered Linux machine is discovered and displayed automatically.
 5. **Uninstall anytime**:
    ```bash
-   bash scripts/uninstall_linux_agent.sh
+   bash ~/.local/share/systempulse-agent/scripts/uninstall_linux_agent.sh
    ```
+   See [docs/LINUX_AGENT.md](LINUX_AGENT.md) for prerequisites, service status/logs commands, and troubleshooting.
 
 ---
 
