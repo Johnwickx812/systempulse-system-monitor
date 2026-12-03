@@ -60,4 +60,28 @@ class IngestPayload(BaseModel):
                 raise ValueError(f"snapshot.{section} must be an object")
         if not self.device_info.get("hostname"):
             raise ValueError("device_info.hostname is required")
+
+        pct_checks = (
+            ("snapshot.cpu.usage_percent", self.snapshot["cpu"].get("usage_percent")),
+            ("snapshot.ram.percent", self.snapshot["ram"].get("percent")),
+            ("snapshot.disk.max_percent", self.snapshot["disk"].get("max_percent")),
+        )
+        for label, val in pct_checks:
+            if val is not None:
+                fval = float(val)
+                if fval < 0.0 or fval > 100.0:
+                    raise ValueError(f"{label} must be between 0 and 100")
+
+        non_neg_checks = (
+            ("snapshot.ram.used_bytes", self.snapshot["ram"].get("used_bytes")),
+            ("snapshot.ram.total_bytes", self.snapshot["ram"].get("total_bytes")),
+            ("snapshot.network.bytes_sent", self.snapshot["network"].get("bytes_sent")),
+            ("snapshot.network.bytes_recv", self.snapshot["network"].get("bytes_recv")),
+            ("snapshot.network.upload_bps", self.snapshot["network"].get("upload_bps")),
+            ("snapshot.network.download_bps", self.snapshot["network"].get("download_bps")),
+            ("snapshot.uptime.uptime_seconds", self.snapshot["uptime"].get("uptime_seconds")),
+        )
+        for label, val in non_neg_checks:
+            if val is not None and float(val) < 0.0:
+                raise ValueError(f"{label} must be non-negative")
         return self

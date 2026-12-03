@@ -65,10 +65,12 @@ def render(context: dict[str, Any]) -> None:
         )
     with c2:
         freq_str = f"{cpu['freq_mhz']:.0f} MHz" if cpu.get("freq_mhz") else "Not available"
+        temp_c = cpu.get("temperature_c")
+        temp_str = f"{temp_c:.1f} °C" if temp_c is not None else "Not supported"
         render_metric_card(
-            "Cores & Frequency",
+            "Cores, Frequency & Temp",
             f"{cpu.get('logical_cores', 0)} Logical / {cpu.get('physical_cores', 0)} Physical",
-            f"Current Frequency: {freq_str}",
+            f"Freq: {freq_str} | CPU Temp: {temp_str}",
         )
     with c3:
         load_str = (
@@ -138,7 +140,7 @@ def render(context: dict[str, Any]) -> None:
         else:
             swap_val = f"{ram['swap_percent']:.1f}%"
             swap_sub = (
-                f"Total swap: {ram['swap_total_bytes'] / (1024**3):.2f} GB"
+                f"{ram['swap_used_bytes'] / (1024**3):.2f} / {ram['swap_total_bytes'] / (1024**3):.2f} GB"
                 if ram["swap_total_bytes"]
                 else "No swap configured"
             )
@@ -212,6 +214,7 @@ def render(context: dict[str, Any]) -> None:
                 [
                     {
                         "Interface": iface["name"],
+                        "Role": iface.get("role", "Primary"),
                         "Up": "Yes" if iface["is_up"] else "No",
                         "Link Speed": f"{iface['speed_mbps']} Mbps" if iface["speed_mbps"] else "N/A",
                         "IPv4": iface["ipv4"],

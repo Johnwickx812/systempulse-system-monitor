@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import argparse
 import json
+from copy import deepcopy
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from alerts import compute_overall_health, evaluate_and_record_alerts
+from monitor import evaluate_threshold_status
 from database import (
     DatabaseError,
     authenticate_remote_agent_token,
@@ -45,6 +47,67 @@ def _sanitize_processes(proc_payload: dict[str, Any] | None) -> dict[str, Any]:
     return cleaned
 
 
+def _validate_snapshot_bounds(snapshot: dict[str, Any]) -> str | None:
+    """Reject negative counters or out-of-range percentage values in telemetry payloads."""
+    pct_checks = (
+        ("cpu.usage_percent", snapshot["cpu"].get("usage_percent")),
+        ("ram.percent", snapshot["ram"].get("percent")),
+        ("disk.max_percent", snapshot["disk"].get("max_percent")),
+    )
+    for label, val in pct_checks:
+        if val is not None:
+            try:
+                fval = float(val)
+            except (TypeError, ValueError):
+                return f"Invalid numeric value for {label}."
+            if fval < 0.0 or fval > 100.0:
+                return f"{label} must be between 0 and 100."
+
+    non_neg_checks = (
+        ("ram.used_bytes", snapshot["ram"].get("used_bytes")),
+        ("ram.total_bytes", snapshot["ram"].get("total_bytes")),
+        ("network.bytes_sent", snapshot["network"].get("bytes_sent")),
+        ("network.bytes_recv", snapshot["network"].get("bytes_recv")),
+        ("network.upload_bps", snapshot["network"].get("upload_bps")),
+        ("network.download_bps", snapshot["network"].get("download_bps")),
+        ("uptime.uptime_seconds", snapshot["uptime"].get("uptime_seconds")),
+    )
+    for label, val in non_neg_checks:
+        if val is not None:
+            try:
+                if float(val) < 0.0:
+                    return f"{label} must be non-negative."
+            except (TypeError, ValueError):
+                return f"Invalid numeric value for {label}."
+    return None
+
+
+def _apply_user_thresholds(snapshot: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    """Re-evaluate CPU, RAM, and Disk statuses against the user's configured thresholds."""
+    evaluated = deepcopy(snapshot)
+    evaluated["cpu"]["status"] = evaluate_threshold_status(
+        evaluated["cpu"].get("usage_percent"),
+        float(config.get("cpu_warning", 80.0)),
+        float(config.get("cpu_critical", 95.0)),
+    )
+    evaluated["ram"]["status"] = evaluate_threshold_status(
+        evaluated["ram"].get("percent"),
+        float(config.get("ram_warning", 80.0)),
+        float(config.get("ram_critical", 95.0)),
+    )
+    disk_warn = float(config.get("disk_warning", 80.0))
+    disk_crit = float(config.get("disk_critical", 95.0))
+    evaluated["disk"]["status"] = evaluate_threshold_status(
+        evaluated["disk"].get("max_percent"),
+        disk_warn,
+        disk_crit,
+    )
+    for part in evaluated["disk"].get("partitions", []):
+        if isinstance(part, dict):
+            part["status"] = evaluate_threshold_status(part.get("percent"), disk_warn, disk_crit)
+    return evaluated
+
+
 def process_ingest_payload(
     raw_token: str,
     payload: dict[str, Any],
@@ -67,6 +130,10 @@ def process_ingest_payload(
         if not isinstance(snapshot.get(section), dict):
             return HTTPStatus.BAD_REQUEST, {"error": f"Missing snapshot section: '{section}'."}
 
+    bounds_error = _validate_snapshot_bounds(snapshot)
+    if bounds_error is not None:
+        return HTTPStatus.BAD_REQUEST, {"error": bounds_error}
+
     services_list = payload.get("services")
     if not isinstance(services_list, list):
         services_list = []
@@ -78,25 +145,26 @@ def process_ingest_payload(
     try:
         config = get_monitoring_config(user_id, db_path=db_path)
         device_id = upsert_device(user_id, dev_info, db_path=db_path)
-        health = compute_overall_health(snapshot, services_list)
+        evaluated_snapshot = _apply_user_thresholds(snapshot, config)
+        health = compute_overall_health(evaluated_snapshot, services_list)
 
-        recorded_at = snapshot.get("recorded_at")
+        recorded_at = evaluated_snapshot.get("recorded_at")
         insert_system_metric(
             user_id,
             device_id,
             {
                 "recorded_at": recorded_at,
-                "cpu_percent": snapshot["cpu"].get("usage_percent"),
-                "ram_percent": snapshot["ram"].get("percent"),
-                "ram_used_bytes": int(snapshot["ram"].get("used_bytes") or 0),
-                "ram_total_bytes": int(snapshot["ram"].get("total_bytes") or 0),
-                "disk_percent": snapshot["disk"].get("max_percent"),
-                "disk_partitions": snapshot["disk"].get("partitions", []),
-                "net_bytes_sent": int(snapshot["network"].get("bytes_sent") or 0),
-                "net_bytes_recv": int(snapshot["network"].get("bytes_recv") or 0),
-                "net_upload_bps": float(snapshot["network"].get("upload_bps") or 0.0),
-                "net_download_bps": float(snapshot["network"].get("download_bps") or 0.0),
-                "uptime_seconds": snapshot["uptime"].get("uptime_seconds"),
+                "cpu_percent": evaluated_snapshot["cpu"].get("usage_percent"),
+                "ram_percent": evaluated_snapshot["ram"].get("percent"),
+                "ram_used_bytes": int(evaluated_snapshot["ram"].get("used_bytes") or 0),
+                "ram_total_bytes": int(evaluated_snapshot["ram"].get("total_bytes") or 0),
+                "disk_percent": evaluated_snapshot["disk"].get("max_percent"),
+                "disk_partitions": evaluated_snapshot["disk"].get("partitions", []),
+                "net_bytes_sent": int(evaluated_snapshot["network"].get("bytes_sent") or 0),
+                "net_bytes_recv": int(evaluated_snapshot["network"].get("bytes_recv") or 0),
+                "net_upload_bps": float(evaluated_snapshot["network"].get("upload_bps") or 0.0),
+                "net_download_bps": float(evaluated_snapshot["network"].get("download_bps") or 0.0),
+                "uptime_seconds": evaluated_snapshot["uptime"].get("uptime_seconds"),
                 "overall_status": health["overall_status"],
             },
             db_path=db_path,
@@ -105,7 +173,7 @@ def process_ingest_payload(
         evaluate_and_record_alerts(
             user_id=user_id,
             device_id=device_id,
-            snapshot=snapshot,
+            snapshot=evaluated_snapshot,
             services=services_list,
             thresholds=config,
             db_path=db_path,
@@ -115,7 +183,7 @@ def process_ingest_payload(
             user_id=user_id,
             device_id=device_id,
             device_info=dev_info,
-            snapshot=snapshot,
+            snapshot=evaluated_snapshot,
             services=services_list,
             processes=processes,
             health=health,

@@ -50,13 +50,42 @@ def evaluate_threshold_status(
     return STATUS_NORMAL
 
 
+def collect_cpu_temperature() -> tuple[float | None, str | None]:
+    """Read Linux CPU package temperature in Celsius if exposed by psutil sensors."""
+    if not hasattr(psutil, "sensors_temperatures"):
+        return None, None
+    try:
+        temps = psutil.sensors_temperatures(fahrenheit=False) or {}
+    except (NotImplementedError, OSError, RuntimeError, AttributeError):
+        return None, None
+
+    if not isinstance(temps, dict):
+        return None, None
+
+    preferred_chips = ("coretemp", "k10temp", "zenpower", "cpu_thermal", "soc_thermal", "acpitz")
+    for chip in preferred_chips:
+        entries = temps.get(chip) or []
+        valid = [e for e in entries if getattr(e, "current", None) is not None and -40.0 < float(e.current) < 150.0]
+        if valid:
+            # Prefer Package / Tctl reading if labeled, otherwise first valid sensor
+            labeled = [e for e in valid if any(k in (e.label or "").lower() for k in ("package", "tctl", "tdie", "cpu"))]
+            chosen = labeled[0] if labeled else valid[0]
+            label = f"{chip}:{chosen.label}" if getattr(chosen, "label", "") else chip
+            return round(float(chosen.current), 1), label
+    return None, None
+
+
 def collect_cpu_metrics(warning_threshold: float = 80.0, critical_threshold: float = 95.0) -> dict[str, Any]:
-    """Collect current CPU utilization, core counts, frequency, and load average."""
+    """Collect synchronized CPU utilization, per-core usage, frequency, temp, and load average."""
     usage_percent: float | None = None
     per_core: list[float] = []
     try:
-        usage_percent = round(float(psutil.cpu_percent(interval=0.2)), 1)
-        per_core = [round(float(x), 1) for x in psutil.cpu_percent(interval=None, percpu=True)]
+        per_core_raw = psutil.cpu_percent(interval=0.2, percpu=True)
+        per_core = [round(float(x), 1) for x in per_core_raw]
+        if per_core:
+            usage_percent = round(sum(per_core) / len(per_core), 1)
+        else:
+            usage_percent = round(float(psutil.cpu_percent(interval=0.2)), 1)
     except (OSError, RuntimeError):
         usage_percent = None
         per_core = []
@@ -84,6 +113,8 @@ def collect_cpu_metrics(warning_threshold: float = 80.0, critical_threshold: flo
         except OSError:
             load_avg = None
 
+    temp_c, temp_sensor = collect_cpu_temperature()
+
     return {
         "usage_percent": usage_percent,
         "per_core_percent": per_core,
@@ -91,6 +122,8 @@ def collect_cpu_metrics(warning_threshold: float = 80.0, critical_threshold: flo
         "physical_cores": physical_cores,
         "freq_mhz": freq_mhz,
         "load_avg": load_avg,
+        "temperature_c": temp_c,
+        "temperature_sensor": temp_sensor,
         "status": evaluate_threshold_status(usage_percent, warning_threshold, critical_threshold),
     }
 
@@ -166,6 +199,7 @@ def collect_disk_metrics(warning_threshold: float = 80.0, critical_threshold: fl
 
     partitions: list[dict[str, Any]] = []
     seen_mounts: set[str] = set()
+    seen_st_devs: set[int] = set()
 
     for part in relevant_parts:
         if part.mountpoint in seen_mounts:
@@ -176,6 +210,16 @@ def collect_disk_metrics(warning_threshold: float = 80.0, critical_threshold: fl
             usage = psutil.disk_usage(part.mountpoint)
         except (PermissionError, OSError):
             continue
+
+        # Deduplicate Linux bind mounts pointing to the same underlying filesystem device ID
+        try:
+            st_dev = os.stat(part.mountpoint).st_dev
+        except OSError:
+            st_dev = None
+        if st_dev is not None:
+            if st_dev in seen_st_devs:
+                continue
+            seen_st_devs.add(st_dev)
 
         if usage.total <= 0:
             continue
@@ -259,8 +303,31 @@ def calculate_network_speeds(
     return upload_bps, download_bps, True
 
 
+VIRTUAL_IFACE_PREFIXES = (
+    "lo",
+    "docker",
+    "veth",
+    "br-",
+    "virbr",
+    "cni",
+    "flannel",
+    "kube-ipvs",
+    "loopback",
+)
+
+
+def _is_virtual_or_loopback_interface(iface_name: str) -> bool:
+    """Return True for loopback or virtual container-bridge NICs that double-count traffic."""
+    low = iface_name.strip().lower()
+    if low in {"lo", "lo0"}:
+        return True
+    return any(low.startswith(prefix) for prefix in VIRTUAL_IFACE_PREFIXES if prefix != "lo") or low.startswith(
+        "loopback"
+    )
+
+
 def collect_network_metrics(previous_reading: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Collect network totals, calculated speeds, and interface information."""
+    """Collect physical/primary network totals, calculated speeds, and interface information."""
     now_ts = time.monotonic()
     counters = None
     try:
@@ -284,8 +351,19 @@ def collect_network_metrics(previous_reading: dict[str, Any] | None = None) -> d
             "interfaces": [],
         }
 
-    bytes_sent = int(counters.bytes_sent)
-    bytes_recv = int(counters.bytes_recv)
+    per_nic: dict[str, Any] = {}
+    try:
+        per_nic = psutil.net_io_counters(pernic=True) or {}
+    except (OSError, RuntimeError):
+        per_nic = {}
+
+    primary_nics = [io for name, io in per_nic.items() if not _is_virtual_or_loopback_interface(name)]
+    if primary_nics:
+        bytes_sent = sum(int(io.bytes_sent) for io in primary_nics)
+        bytes_recv = sum(int(io.bytes_recv) for io in primary_nics)
+    else:
+        bytes_sent = int(counters.bytes_sent)
+        bytes_recv = int(counters.bytes_recv)
 
     upload_bps, download_bps, speed_ready = calculate_network_speeds(
         current_bytes_sent=bytes_sent,
@@ -298,7 +376,6 @@ def collect_network_metrics(previous_reading: dict[str, Any] | None = None) -> d
     try:
         addrs = psutil.net_if_addrs()
         stats = psutil.net_if_stats()
-        per_nic = psutil.net_io_counters(pernic=True)
 
         for iface_name, iface_addrs in addrs.items():
             ipv4_list = []
@@ -315,6 +392,7 @@ def collect_network_metrics(previous_reading: dict[str, Any] | None = None) -> d
             interfaces.append(
                 {
                     "name": iface_name,
+                    "role": "Loopback/Virtual" if _is_virtual_or_loopback_interface(iface_name) else "Primary",
                     "is_up": bool(iface_stat.isup) if iface_stat else False,
                     "speed_mbps": int(iface_stat.speed) if iface_stat and iface_stat.speed else 0,
                     "ipv4": ", ".join(ipv4_list) if ipv4_list else "—",
